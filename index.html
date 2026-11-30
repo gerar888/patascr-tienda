@@ -796,6 +796,15 @@ function Registrar({ ventas, gastos, fijos, precios, enlaces, cierres, cfg, guar
 
 
 /* ---------- presentaciones vendibles de un artículo ---------- */
+/* Club Patas: granel (por kilo) acumula 5 %; sacos, empaques y lo demás, 2 %.
+   La misma regla está en functions/index.js: si se cambia aquí, se cambia allá. */
+const TASA_GRANEL = 0.05, TASA_EMPAQUE = 0.02;
+const tasaPuntos = (modo) => modo === "kg" ? TASA_GRANEL : TASA_EMPAQUE;
+function puntosDeVenta(monto, items) {
+  if (!items || !items.length) return Math.floor(monto * TASA_EMPAQUE);
+  return Math.floor(items.reduce((a, i) => a + num(i.total) * tasaPuntos(i.modo), 0));
+}
+
 function presentaciones(p) {
   const out = [], esU = p.unidad === "u", peso = num(p.peso), costo = num(p.costo);
   const pk = num(p.precioKilo), ps = num(p.precioSaco);
@@ -1060,7 +1069,8 @@ function VentaForm({ clientes, ventas, gastos, precios, enlaces, cierres, cfg, g
     .map((c) => ({ ...c, _et: etiquetaClub(c) }))
     .sort(porNombre), [clientes]);
   const miembro = clienteId ? club.find((c) => c.id === clienteId) : null;
-  const puntosVenta = miembro ? Math.floor(num(monto) * 0.05) : 0;
+  const puntosVenta = miembro ? puntosDeVenta(num(monto), hayLineas ? items.map((i)=>({
+    modo: i.modo, total: num(i.total) * (totalItems > 0 ? num(monto)/totalItems : 1) })) : null) : 0;
 
   const escribirCliente = (txt) => {
     const m = club.find((c) => c._et === txt);

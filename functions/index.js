@@ -23,7 +23,8 @@ const PASSKIT_API = "https://api.pub2.passkit.io";   // región Estados Unidos
 const PROGRAMA = "7zCUTMU3YInfWfq4wWn1BC";           // Settings → General → Program id (revisar I mayúscula vs l)
 const TIENDA = "patascr";
 const BASE_DATOS = "default";                        // el mismo nombre que usa index.html
-const PORCENTAJE = 0.05;                             // 5 % del monto en puntos
+const TASA_GRANEL = 0.05;                            // por kilo (granel)
+const TASA_EMPAQUE = 0.02;                           // sacos, empaques, unidades y líneas libres
 const REGION = "us-central1";
 
 const PASSKIT_KEY = defineSecret("PASSKIT_KEY");
@@ -103,6 +104,16 @@ async function sincronizar() {
   return total;
 }
 
+/* Misma regla que index.html: cada línea suma según cómo se vendió.
+   Una venta sin líneas (solo monto) no se sabe qué llevó, así que va al 2 %. */
+function calcularPuntos(v) {
+  const items = Array.isArray(v.items) ? v.items : [];
+  if (!items.length) return Math.floor((Number(v.monto) || 0) * TASA_EMPAQUE);
+  const suma = items.reduce((a, i) =>
+    a + (Number(i.total) || 0) * (i.modo === "kg" ? TASA_GRANEL : TASA_EMPAQUE), 0);
+  return Math.floor(suma);
+}
+
 /* ---------- funciones ---------- */
 exports.actualizarClientes = onCall({ region: REGION, secrets: SECRETOS }, async (req) => {
   if (!req.auth) throw new HttpsError("unauthenticated", "Hay que entrar a la app primero.");
@@ -129,7 +140,7 @@ exports.asignarPuntos = onDocumentCreated(
        Las importaciones viejas no traen clienteId y no suman nada. */
     if (!v.clienteId || v.puntosEstado) return;
 
-    const puntos = Math.floor((Number(v.monto) || 0) * PORCENTAJE);
+    const puntos = calcularPuntos(v);
     if (puntos <= 0) return snap.ref.update({ puntos: 0, puntosEstado: "ok" });
 
     try {
