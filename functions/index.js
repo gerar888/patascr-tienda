@@ -46,21 +46,26 @@ function credenciales() {
   return invertidas ? [s, k] : [k, s];
 }
 
-function jwt() {
+function jwt(metodo, url, cuerpoTexto) {
   const [uid, secreto] = credenciales();
   const ahora = Math.floor(Date.now() / 1000);
   const h = b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
-  const c = b64url(JSON.stringify({ uid, iat: ahora, exp: ahora + 600, web: true }));
+  /* PassKit firma también la petición: url, método y, si hay cuerpo, su SHA-256 en hex */
+  const claims = { uid, iat: ahora, exp: ahora + 600, url, method: metodo };
+  if (cuerpoTexto) claims.signature = crypto.createHash("sha256").update(cuerpoTexto).digest("hex");
+  const c = b64url(JSON.stringify(claims));
   const firma = crypto.createHmac("sha256", secreto).update(h + "." + c).digest("base64")
     .replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
   return `${h}.${c}.${firma}`;
 }
 
 async function pk(metodo, ruta, cuerpo, reintento) {
-  const r = await fetch(PASSKIT_API + ruta, {
+  const url = PASSKIT_API + ruta;
+  const cuerpoTexto = cuerpo ? JSON.stringify(cuerpo) : "";
+  const r = await fetch(url, {
     method: metodo,
-    headers: { Authorization: jwt(), "Content-Type": "application/json" },
-    body: cuerpo ? JSON.stringify(cuerpo) : undefined,
+    headers: { Authorization: jwt(metodo, url, cuerpoTexto), "Content-Type": "application/json" },
+    body: cuerpoTexto || undefined,
   });
   const texto = await r.text();
   if (r.status === 401 && /user record/i.test(texto) && !reintento) {
