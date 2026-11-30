@@ -14,7 +14,7 @@ const { initializeApp } = require("firebase-admin/app");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
-const { onDocumentCreated } = require("firebase-functions/v2/firestore");
+const { onDocumentCreated, onDocumentDeleted } = require("firebase-functions/v2/firestore");
 const { defineSecret } = require("firebase-functions/params");
 const logger = require("firebase-functions/logger");
 
@@ -172,6 +172,27 @@ exports.asignarPuntos = onDocumentCreated(
     } catch (e) {
       logger.error("No se pudieron asignar puntos", v.id, e);
       await snap.ref.update({ puntos, puntosEstado: "error", puntosError: String(e.message || e).slice(0, 300) });
+    }
+  }
+);
+
+/* Si se borra una venta que ya había sumado puntos, se le rebajan en PassKit. */
+exports.quitarPuntos = onDocumentDeleted(
+  { region: REGION, secrets: SECRETOS, database: BASE_DATOS, document: `tiendas/${TIENDA}/ventas/{ventaId}` },
+  async (evento) => {
+    const snap = evento.data;
+    if (!snap) return;
+    const v = snap.data();
+    const puntos = Number(v.puntos) || 0;
+    if (!v.clienteId || v.puntosEstado !== "ok" || puntos <= 0) return;
+    try {
+      await pk("PUT", "/members/member/points/burn", { id: v.clienteId, programId: PROGRAMA, points: puntos });
+      await col("clientes").doc(v.clienteId).set(
+        { puntos: FieldValue.increment(-puntos), actualizado: Date.now() }, { merge: true }
+      );
+      logger.info(`Venta ${v.id} borrada: se rebajaron ${puntos} pts a ${v.clienteId}`);
+    } catch (e) {
+      logger.error("No se pudieron rebajar los puntos de la venta borrada", v.id, e);
     }
   }
 );
