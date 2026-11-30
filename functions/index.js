@@ -20,7 +20,7 @@ const logger = require("firebase-functions/logger");
 
 /* ---------- ajustes ---------- */
 const PASSKIT_API = "https://api.pub2.passkit.io";   // región Estados Unidos
-const PROGRAMA = "7zCUTMU3YInfWfq4wWn1BC";           // Settings → General → Program id (revisar I mayúscula vs l)
+const PROGRAMA = "7zCUTMU3YlnfWfq4wWn1BC";           // Settings → General → Program id
 const TIENDA = "patascr";
 const BASE_DATOS = "default";                        // el mismo nombre que usa index.html
 const TASA_GRANEL = 0.05;                            // por kilo (granel)
