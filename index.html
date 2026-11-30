@@ -115,6 +115,7 @@ import {
 import {
   getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-functions.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyACy5Q_HgwBBpMmiEaLWZBKgUWB55cLT1A",
@@ -134,6 +135,7 @@ const db = initializeFirestore(app, {
   experimentalForceLongPolling: true
 }, BASE_DATOS);
 const auth = getAuth(app);
+const funciones = getFunctions(app, "us-central1");
 
 const ruta = (col) => collection(db, "tiendas", TIENDA, col);
 
@@ -173,6 +175,8 @@ window.FB = {
       await new Promise((r) => setTimeout(r, 150));
     }
   },
+  /* llama una Cloud Function (por ejemplo "actualizarClientes") */
+  llamar: async (nombre, datos) => (await httpsCallable(funciones, nombre)(datos || {})).data,
   reconectar: async () => { await disableNetwork(db); await enableNetwork(db); }
 };
 window.dispatchEvent(new Event("fb-listo"));
@@ -585,6 +589,7 @@ function App() {
   const [cierres] = useColeccion("cierres", sesion);
   const [movs] = useColeccion("movimientos", sesion);
   const [cfgArr] = useColeccion("config", sesion);
+  const [clientes] = useColeccion("clientes", sesion);
   const cfg = { ...CFG_DEF, ...(cfgArr[0] || {}) };
   aplicarIVA(cfg);   /* una sola convención de IVA para toda la app */
 
@@ -782,7 +787,7 @@ function Registrar({ ventas, gastos, fijos, precios, enlaces, cierres, cfg, guar
       </div>
       <div className="lg:max-w-2xl">
       {modo === "venta"
-        ? <VentaForm ventas={ventas} gastos={gastos} precios={precios} enlaces={enlaces} cierres={cierres} cfg={cfg} guardar={guardar} aviso={aviso} usuario={usuario} />
+        ? <VentaForm clientes={clientes} ventas={ventas} gastos={gastos} precios={precios} enlaces={enlaces} cierres={cierres} cfg={cfg} guardar={guardar} aviso={aviso} usuario={usuario} />
         : <GastoForm ventas={ventas} gastos={gastos} fijos={fijos} precios={precios} enlaces={enlaces} cfg={cfg} guardar={guardar} borrar={borrar} aviso={aviso} usuario={usuario} />}
       </div>
     </div>
@@ -791,6 +796,15 @@ function Registrar({ ventas, gastos, fijos, precios, enlaces, cierres, cfg, guar
 
 
 /* ---------- presentaciones vendibles de un artículo ---------- */
+/* Club Patas: granel (por kilo) acumula 5 %; sacos, empaques y lo demás, 2 %.
+   La misma regla está en functions/index.js: si se cambia aquí, se cambia allá. */
+const TASA_GRANEL = 0.05, TASA_EMPAQUE = 0.02;
+const tasaPuntos = (modo) => modo === "kg" ? TASA_GRANEL : TASA_EMPAQUE;
+function puntosDeVenta(monto, items) {
+  if (!items || !items.length) return Math.floor(monto * TASA_EMPAQUE);
+  return Math.floor(items.reduce((a, i) => a + num(i.total) * tasaPuntos(i.modo), 0));
+}
+
 function presentaciones(p) {
   const out = [], esU = p.unidad === "u", peso = num(p.peso), costo = num(p.costo);
   const pk = num(p.precioKilo), ps = num(p.precioSaco);
@@ -982,11 +996,13 @@ function LineaVenta({ it, precios, onCambiar, onQuitar }) {
   );
 }
 
-function VentaForm({ ventas, gastos, precios, enlaces, cierres, cfg, guardar, aviso, usuario }) {
+function VentaForm({ clientes, ventas, gastos, precios, enlaces, cierres, cfg, guardar, aviso, usuario }) {
   const [fecha, setFecha] = useState(hoyISO());
   const [prod, setProd] = useState("");
   const [monto, setMonto] = useState("");
   const [cliente, setCliente] = useState("");
+  const [clienteId, setClienteId] = useState(null);
+  const [sincronizando, setSincronizando] = useState(false);
   const [pago, setPago] = useState("Efectivo");
   const [importar, setImportar] = useState(false);
   const [cerrarCaja, setCerrarCaja] = useState(false);
@@ -1044,6 +1060,34 @@ function VentaForm({ ventas, gastos, precios, enlaces, cierres, cfg, guardar, av
 
   const productosPrev = useMemo(() => { const s = new Set(); ventas.forEach((v) => partes(v.producto).forEach((p) => s.add(p))); return [...s].sort(); }, [ventas]);
   const clientesPrev = useMemo(() => [...new Set(ventas.map((v) => v.cliente).filter(Boolean))].sort(), [ventas]);
+
+  /* Club Patas: los clientes vienen de PassKit. La etiqueta lleva mascota y celular
+     para distinguir a dos clientes con el mismo nombre. */
+  const etiquetaClub = (c) => [c.nombre, c.mascota, c.celular].filter(Boolean).join(" · ");
+  const club = useMemo(() => (clientes || [])
+    .filter((c) => c.estado !== "DELETED")
+    .map((c) => ({ ...c, _et: etiquetaClub(c) }))
+    .sort(porNombre), [clientes]);
+  const miembro = clienteId ? club.find((c) => c.id === clienteId) : null;
+  const puntosVenta = miembro ? puntosDeVenta(num(monto), hayLineas ? items.map((i)=>({
+    modo: i.modo, total: num(i.total) * (totalItems > 0 ? num(monto)/totalItems : 1) })) : null) : 0;
+
+  const escribirCliente = (txt) => {
+    const m = club.find((c) => c._et === txt);
+    if (m) { setCliente(m.nombre); setClienteId(m.id); }
+    else { setCliente(txt); setClienteId(null); }
+  };
+  const actualizarClub = async () => {
+    setSincronizando(true);
+    try {
+      const r = await window.FB.llamar("actualizarClientes");
+      aviso("○ Club actualizado · " + r.total + " clientes");
+    } catch (e) {
+      aviso("● No se pudo actualizar el Club");
+      console.error(e);
+    }
+    setSincronizando(false);
+  };
   const recientes = useMemo(() => {
     const c = {};
     [...ventas].sort((a,b)=>(b.creado||0)-(a.creado||0)).slice(0,60).forEach((v) => partes(v.producto).forEach((p) => (c[p] = (c[p]||0)+1)));
@@ -1070,6 +1114,7 @@ function VentaForm({ ventas, gastos, precios, enlaces, cierres, cfg, guardar, av
   const registrar = async () => {
     const m = num(monto);
     let doc = { id: UID(), creado: Date.now(), fecha, monto: m, cliente: cliente.trim(), pago, usuario };
+    if (miembro) doc.clienteId = miembro.id;   /* la Cloud Function le suma los puntos */
 
     if (porLinea && items.length) {
       /* factor de ajuste: si el cobro se editó a mano, se reparte proporcional
@@ -1093,8 +1138,8 @@ function VentaForm({ ventas, gastos, precios, enlaces, cierres, cfg, guardar, av
     }
 
     await guardar("ventas", doc);
-    setProd(""); setMonto(""); setCliente(""); setItems([]); setAjustando(false);
-    aviso("Cobrado · " + C(m));
+    setProd(""); setMonto(""); setCliente(""); setClienteId(null); setItems([]); setAjustando(false);
+    aviso("Cobrado · " + C(m) + (miembro && puntosVenta > 0 ? " · +" + puntosVenta + " pts" : ""));
     if (!porLinea && montoRef.current) montoRef.current.focus();
   };
 
@@ -1276,9 +1321,26 @@ function VentaForm({ ventas, gastos, precios, enlaces, cierres, cfg, guardar, av
 
         {/* ---------- secundarios ---------- */}
         <div className="mt-4">
-          <Lbl>Cliente (opcional)</Lbl>
-          <Inp list="clis" value={cliente} onChange={(e)=>setCliente(e.target.value)} placeholder="Daisy" />
-          <datalist id="clis">{clientesPrev.map((c)=><option key={c} value={c} />)}</datalist>
+          <div className="flex items-baseline justify-between">
+            <Lbl>Cliente (opcional)</Lbl>
+            <button onClick={actualizarClub} disabled={sincronizando}
+              className="f-head text-[10px] text-[var(--signal)] tap-44 px-2 -mr-2 disabled:text-[var(--muted)]">
+              {sincronizando ? "◐ Actualizando" : "↻ Actualizar Club"}
+            </button>
+          </div>
+          <Inp list="clis" value={miembro ? miembro._et : cliente} onChange={(e)=>escribirCliente(e.target.value)} placeholder="Escribí el nombre o la mascota" />
+          <datalist id="clis">
+            {club.map((c)=><option key={c.id} value={c._et} />)}
+            {clientesPrev.filter((n)=>!club.some((c)=>c.nombre === n)).map((c)=><option key={c} value={c} />)}
+          </datalist>
+          {miembro ? (
+            <div className="mt-1.5 flex items-baseline justify-between text-[12px]">
+              <span>★ Club Patas · <span className="f-mono">{(miembro.puntos || 0).toLocaleString("es-CR")}</span> pts</span>
+              {puntosVenta > 0 && <span className="f-mono text-[var(--ink)]">+ {puntosVenta} pts</span>}
+            </div>
+          ) : cliente.trim() && club.length > 0 ? (
+            <div className="mt-1.5 text-[12px] text-[var(--muted)]">○ No está en el Club. Esta venta no suma puntos.</div>
+          ) : null}
         </div>
 
         <div className="mt-3">
@@ -1315,7 +1377,11 @@ function VentaForm({ ventas, gastos, precios, enlaces, cierres, cfg, guardar, av
             <div key={v.id} className="px-3 py-2.5 flex justify-between items-center gap-3">
               <div className="min-w-0">
                 <div className="text-[14px] truncate">{v.producto}</div>
-                <div className="text-[11px] text-[var(--muted)]">{[v.cliente, v.pago].filter(Boolean).join(" · ")}</div>
+                <div className="text-[11px] text-[var(--muted)]">
+                  {[v.cliente, v.pago].filter(Boolean).join(" · ")}
+                  {v.clienteId && (v.puntosEstado === "ok" ? " · ★ +" + (v.puntos || 0) + " pts"
+                    : v.puntosEstado === "error" ? " · ● puntos sin asignar" : " · ◐ asignando puntos")}
+                </div>
               </div>
               <Monto v={C(v.monto)} dir="in" className="text-[14px]" />
             </div>

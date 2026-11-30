@@ -1,0 +1,157 @@
+/* Patas CR · puente entre la app de la tienda y el Club Patas en PassKit.
+ *
+ * - actualizarClientes: la app lo llama con el botón "Actualizar Club".
+ * - clientesNocturno:   lo mismo, solo, todas las noches a las 2 a. m.
+ * - asignarPuntos:      cuando se guarda una venta con cliente del Club,
+ *                       le suma los puntos en PassKit (se actualiza el pase).
+ *
+ * Las credenciales van como secretos de Firebase, nunca en el código:
+ *   firebase functions:secrets:set PASSKIT_KEY
+ *   firebase functions:secrets:set PASSKIT_SECRET
+ */
+const crypto = require("crypto");
+const { initializeApp } = require("firebase-admin/app");
+const { getFirestore, FieldValue } = require("firebase-admin/firestore");
+const { onCall, HttpsError } = require("firebase-functions/v2/https");
+const { onSchedule } = require("firebase-functions/v2/scheduler");
+const { onDocumentCreated } = require("firebase-functions/v2/firestore");
+const { defineSecret } = require("firebase-functions/params");
+const logger = require("firebase-functions/logger");
+
+/* ---------- ajustes ---------- */
+const PASSKIT_API = "https://api.pub2.passkit.io";   // región Estados Unidos
+const PROGRAMA = "7zCUTMU3YlnfWfq4wWn1BC";           // Settings → General → Program id
+const TIENDA = "patascr";
+const BASE_DATOS = "default";                        // el mismo nombre que usa index.html
+const TASA_GRANEL = 0.05;                            // por kilo (granel)
+const TASA_EMPAQUE = 0.02;                           // sacos, empaques, unidades y líneas libres
+const REGION = "us-central1";
+
+const PASSKIT_KEY = defineSecret("PASSKIT_KEY");
+const PASSKIT_SECRET = defineSecret("PASSKIT_SECRET");
+const SECRETOS = [PASSKIT_KEY, PASSKIT_SECRET];
+
+initializeApp();
+const db = getFirestore(BASE_DATOS);
+const col = (c) => db.collection("tiendas").doc(TIENDA).collection(c);
+
+/* ---------- PassKit ---------- */
+const b64url = (x) => Buffer.from(x).toString("base64").replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+
+function jwt() {
+  const ahora = Math.floor(Date.now() / 1000);
+  const h = b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const c = b64url(JSON.stringify({ uid: PASSKIT_KEY.value(), iat: ahora, exp: ahora + 600, web: true }));
+  const firma = crypto.createHmac("sha256", PASSKIT_SECRET.value()).update(h + "." + c).digest("base64")
+    .replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+  return `${h}.${c}.${firma}`;
+}
+
+async function pk(metodo, ruta, cuerpo) {
+  const r = await fetch(PASSKIT_API + ruta, {
+    method: metodo,
+    headers: { Authorization: jwt(), "Content-Type": "application/json" },
+    body: cuerpo ? JSON.stringify(cuerpo) : undefined,
+  });
+  const texto = await r.text();
+  if (!r.ok) throw new Error(`PassKit ${metodo} ${ruta} → ${r.status}: ${texto.slice(0, 300)}`);
+  return texto;
+}
+
+/* La lista llega como un objeto JSON por línea: {"result":{...miembro}} */
+function leerLineas(texto) {
+  return texto.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => {
+    try { const o = JSON.parse(l); return o.result || o; } catch (e) { return null; }
+  }).filter((m) => m && m.id);
+}
+
+function aCliente(m) {
+  const p = m.person || {};
+  const meta = m.metaData || {};
+  const nombre = (p.displayName || [p.forename, p.surname].filter(Boolean).join(" ") || p.emailAddress || "Sin nombre").trim();
+  /* la mascota puede venir en cualquier campo extra del formulario */
+  const llaveMascota = Object.keys(meta).find((k) => /mascota|pet/i.test(k));
+  return {
+    id: m.id,
+    externalId: m.externalId || "",
+    nombre,
+    correo: p.emailAddress || "",
+    celular: p.mobileNumber || "",
+    mascota: llaveMascota ? String(meta[llaveMascota]) : "",
+    puntos: Number(m.points || 0),
+    estado: m.status || "",
+    actualizado: Date.now(),
+  };
+}
+
+async function sincronizar() {
+  const TANDA = 500;
+  let offset = 0, total = 0;
+  for (;;) {
+    const texto = await pk("POST", `/members/member/list/${PROGRAMA}`, {
+      filters: { limit: TANDA, offset, orderBy: "created", orderAsc: true },
+    });
+    const miembros = leerLineas(texto);
+    if (!miembros.length) break;
+    const lote = db.batch();
+    miembros.forEach((m) => lote.set(col("clientes").doc(m.id), aCliente(m), { merge: true }));
+    await lote.commit();
+    total += miembros.length;
+    if (miembros.length < TANDA) break;
+    offset += TANDA;
+  }
+  logger.info(`Club Patas: ${total} clientes sincronizados`);
+  return total;
+}
+
+/* Misma regla que index.html: cada línea suma según cómo se vendió.
+   Una venta sin líneas (solo monto) no se sabe qué llevó, así que va al 2 %. */
+function calcularPuntos(v) {
+  const items = Array.isArray(v.items) ? v.items : [];
+  if (!items.length) return Math.floor((Number(v.monto) || 0) * TASA_EMPAQUE);
+  const suma = items.reduce((a, i) =>
+    a + (Number(i.total) || 0) * (i.modo === "kg" ? TASA_GRANEL : TASA_EMPAQUE), 0);
+  return Math.floor(suma);
+}
+
+/* ---------- funciones ---------- */
+exports.actualizarClientes = onCall({ region: REGION, secrets: SECRETOS }, async (req) => {
+  if (!req.auth) throw new HttpsError("unauthenticated", "Hay que entrar a la app primero.");
+  try {
+    return { total: await sincronizar() };
+  } catch (e) {
+    logger.error(e);
+    throw new HttpsError("internal", String(e.message || e));
+  }
+});
+
+exports.clientesNocturno = onSchedule(
+  { region: REGION, secrets: SECRETOS, schedule: "0 2 * * *", timeZone: "America/Costa_Rica" },
+  async () => { await sincronizar(); }
+);
+
+exports.asignarPuntos = onDocumentCreated(
+  { region: REGION, secrets: SECRETOS, database: BASE_DATOS, document: `tiendas/${TIENDA}/ventas/{ventaId}` },
+  async (evento) => {
+    const snap = evento.data;
+    if (!snap) return;
+    const v = snap.data();
+    /* solo ventas registradas en el mostrador con cliente del Club.
+       Las importaciones viejas no traen clienteId y no suman nada. */
+    if (!v.clienteId || v.puntosEstado) return;
+
+    const puntos = calcularPuntos(v);
+    if (puntos <= 0) return snap.ref.update({ puntos: 0, puntosEstado: "ok" });
+
+    try {
+      await pk("PUT", "/members/member/points/earn", { id: v.clienteId, programId: PROGRAMA, points: puntos });
+      await snap.ref.update({ puntos, puntosEstado: "ok" });
+      await col("clientes").doc(v.clienteId).set(
+        { puntos: FieldValue.increment(puntos), actualizado: Date.now() }, { merge: true }
+      );
+    } catch (e) {
+      logger.error("No se pudieron asignar puntos", v.id, e);
+      await snap.ref.update({ puntos, puntosEstado: "error", puntosError: String(e.message || e).slice(0, 300) });
+    }
+  }
+);
