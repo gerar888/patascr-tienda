@@ -38,22 +38,37 @@ const col = (c) => db.collection("tiendas").doc(TIENDA).collection(c);
 /* ---------- PassKit ---------- */
 const b64url = (x) => Buffer.from(x).toString("base64").replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
 
+/* Las credenciales REST son un par key + secret. Si quedaron guardadas al revés,
+   PassKit responde "could not find a user record": en ese caso se prueba el otro orden. */
+let invertidas = false;
+function credenciales() {
+  const k = PASSKIT_KEY.value().trim(), s = PASSKIT_SECRET.value().trim();
+  return invertidas ? [s, k] : [k, s];
+}
+
 function jwt() {
+  const [uid, secreto] = credenciales();
   const ahora = Math.floor(Date.now() / 1000);
   const h = b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
-  const c = b64url(JSON.stringify({ uid: PASSKIT_KEY.value().trim(), iat: ahora, exp: ahora + 600, web: true }));
-  const firma = crypto.createHmac("sha256", PASSKIT_SECRET.value().trim()).update(h + "." + c).digest("base64")
+  const c = b64url(JSON.stringify({ uid, iat: ahora, exp: ahora + 600, web: true }));
+  const firma = crypto.createHmac("sha256", secreto).update(h + "." + c).digest("base64")
     .replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
   return `${h}.${c}.${firma}`;
 }
 
-async function pk(metodo, ruta, cuerpo) {
+async function pk(metodo, ruta, cuerpo, reintento) {
   const r = await fetch(PASSKIT_API + ruta, {
     method: metodo,
     headers: { Authorization: jwt(), "Content-Type": "application/json" },
     body: cuerpo ? JSON.stringify(cuerpo) : undefined,
   });
   const texto = await r.text();
+  if (r.status === 401 && /user record/i.test(texto) && !reintento) {
+    const [uid, secreto] = credenciales();
+    logger.warn(`PassKit no reconoce el key (largo ${uid.length}; el secret mide ${secreto.length}). Pruebo invertidos.`);
+    invertidas = !invertidas;
+    return pk(metodo, ruta, cuerpo, true);
+  }
   if (!r.ok) throw new Error(`PassKit ${metodo} ${ruta} → ${r.status}: ${texto.slice(0, 300)}`);
   return texto;
 }
