@@ -675,7 +675,7 @@ function App() {
             </div>
           )}
           <Limite tab={tab}>
-          {tab === "registrar" && <Registrar ventas={ventas} gastos={gastos} fijos={fijos} precios={precios} enlaces={enlaces} cierres={cierres} cfg={cfg} guardar={guardar} borrar={borrar} aviso={aviso} usuario={sesion.email} />}
+          {tab === "registrar" && <Registrar clientes={clientes} ventas={ventas} gastos={gastos} fijos={fijos} precios={precios} enlaces={enlaces} cierres={cierres} cfg={cfg} guardar={guardar} borrar={borrar} aviso={aviso} usuario={sesion.email} />}
           {tab === "historial" && <Historial ventas={ventas} gastos={gastos} guardar={guardar} borrar={borrar} aviso={aviso} />}
           {tab === "dinero" && <Dinero ventas={ventas} gastos={gastos} cierres={cierres} movs={movs} precios={precios} enlaces={enlaces} fijos={fijos} cfg={cfg} guardar={guardar} borrar={borrar} aviso={aviso} usuario={sesion.email} />}
           {tab === "analisis" && <Analisis ventas={ventas} gastos={gastos} precios={precios} enlaces={enlaces} cierres={cierres} cfg={cfg} />}
@@ -776,7 +776,7 @@ function Login({ aviso, toast }) {
 }
 
 /* ================= REGISTRAR ================= */
-function Registrar({ ventas, gastos, fijos, precios, enlaces, cierres, cfg, guardar, borrar, aviso, usuario }) {
+function Registrar({ clientes, ventas, gastos, fijos, precios, enlaces, cierres, cfg, guardar, borrar, aviso, usuario }) {
   const [modo, setModo] = useState("venta");
   return (
     <div>
