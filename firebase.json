@@ -1,5 +1,5 @@
 {
   "functions": [
-    { "source": "functions", "codebase": "default", "runtime": "nodejs20" }
+    { "source": "functions", "codebase": "default", "runtime": "nodejs22" }
   ]
 }
