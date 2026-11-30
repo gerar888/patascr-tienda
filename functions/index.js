@@ -41,8 +41,8 @@ const b64url = (x) => Buffer.from(x).toString("base64").replace(/=+$/, "").repla
 function jwt() {
   const ahora = Math.floor(Date.now() / 1000);
   const h = b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
-  const c = b64url(JSON.stringify({ uid: PASSKIT_KEY.value(), iat: ahora, exp: ahora + 600, web: true }));
-  const firma = crypto.createHmac("sha256", PASSKIT_SECRET.value()).update(h + "." + c).digest("base64")
+  const c = b64url(JSON.stringify({ uid: PASSKIT_KEY.value().trim(), iat: ahora, exp: ahora + 600, web: true }));
+  const firma = crypto.createHmac("sha256", PASSKIT_SECRET.value().trim()).update(h + "." + c).digest("base64")
     .replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
   return `${h}.${c}.${firma}`;
 }
