@@ -386,6 +386,104 @@ const waLink = (tel, texto) => {
   return `https://wa.me/${num}?text=${encodeURIComponent(texto)}`;
 };
 
+/* ---------- radar de recompra ----------
+   Cada cliente se mide contra su propio ritmo, sacado de sus compras reales.
+   Con dos o más compras: mediana de los días entre compras (una compra atípica
+   no mueve la mediana). Con una sola compra: se estima con los kilos que llevó y
+   un consumo diario de referencia (Ajustes), y se marca como estimado. Así el que
+   compra por primera vez entra al ciclo desde el día uno. */
+const MSJ_VIEJO = "Hola {nombre}, le escribo de Patas CR. ¿Cómo va con el alimento? Si ya se le está acabando le tengo listo el pedido.";
+const primerNombre = (s) => String(s || "").trim().split(/\s+/)[0] || "";
+const kgDeVenta = (v) => (v.items || []).reduce((a, i) => a + (num(i.kg) > 0 ? num(i.kg) : (i.modo === "kg" ? num(i.cantidad) : 0)), 0);
+const productoDeVenta = (v) => {
+  const its = (v.items || []).filter((i) => i.nombre);
+  const top = its.sort((a, b) => num(b.total) - num(a.total))[0];
+  return (top ? top.nombre : partes(v.producto)[0] || "").trim();
+};
+
+function radarClientes(ventas, club, cfg) {
+  const porId = {}, porNom = {};
+  (club || []).filter((c) => c.estado !== "DELETED").forEach((c) => {
+    porId[c.id] = c;
+    const k = aliasDe(c.nombre, cfg);
+    porNom[k] = porNom[k] === undefined ? c : null;   /* dos con el mismo nombre: no se adivina */
+  });
+  const kgDia = cfg && num(cfg.kgDiaRef) > 0 ? num(cfg.kgDiaRef) : 0.3;
+
+  const m = {};
+  ventas.filter((v) => v.cliente || v.clienteId).forEach((v) => {
+    if (ES_MAYOREO(v)) return;
+    const miembro = v.clienteId ? porId[v.clienteId] : null;
+    const k = miembro ? aliasDe(miembro.nombre, cfg) : aliasDe(v.cliente, cfg);
+    if (!k) return;
+    if (!m[k]) m[k] = { clave: k, nombre: (miembro && miembro.nombre) || v.cliente, ventas: [], tel: null, socio: miembro || null };
+    m[k].ventas.push(v);
+    if (!m[k].tel && v.telefono) m[k].tel = v.telefono;
+    if (!m[k].socio && miembro) m[k].socio = miembro;
+  });
+
+  const hoyStr = hoyISO();
+  return Object.values(m).map((c) => {
+    const socio = c.socio || porNom[c.clave] || null;
+    const vs = c.ventas.sort((a, b) => (a.fecha < b.fecha ? -1 : 1));
+    const f = [...new Set(vs.map((v) => v.fecha))].sort();
+    const ultima = f[f.length - 1];
+    const ultVenta = vs.filter((v) => v.fecha === ultima).sort((a, b) => num(b.monto) - num(a.monto))[0];
+    const desde = diasEntre(hoyStr, ultima);
+    let cadencia = null, fuente = "historial";
+    if (f.length >= 2) {
+      const huecos = [];
+      for (let i = 1; i < f.length; i++) huecos.push(diasEntre(f[i], f[i - 1]));
+      huecos.sort((a, b) => a - b);
+      const mitad = Math.floor(huecos.length / 2);
+      cadencia = Math.round(huecos.length % 2 ? huecos[mitad] : (huecos[mitad - 1] + huecos[mitad]) / 2);
+    } else {
+      const kg = vs.filter((v) => v.fecha === ultima).reduce((a, v) => a + kgDeVenta(v), 0);
+      if (kg >= 1) { cadencia = Math.round(kg / kgDia); fuente = "estimado"; }
+    }
+    if (!cadencia || cadencia < 5) return null;
+    const monto = vs.reduce((a, v) => a + num(v.monto), 0);
+    return {
+      clave: c.clave,
+      nombre: c.nombre,
+      tel: c.tel || (socio && socio.celular) || null,
+      mascota: (socio && socio.mascota) || "",
+      puntos: socio ? num(socio.puntos) : null,
+      correo: (socio && socio.correo) || "",
+      compras: f.length, cadencia, fuente, ultima, desde,
+      faltan: cadencia - desde,
+      atraso: desde - cadencia,
+      ticket: monto / vs.length,
+      producto: ultVenta ? productoDeVenta(ultVenta) : "",
+    };
+  }).filter((c) => c && c.desde < 180);
+}
+
+/* Mensaje armado con lo que se sabe de esa persona. Si en Ajustes hay una
+   plantilla propia, se usa esa con {nombre} {mascota} {producto} {dias} {puntos}. */
+function mensajeRecompra(c, cfg) {
+  const nombre = primerNombre(c.nombre);
+  const propio = cfg && cfg.mensajeCliente && cfg.mensajeCliente !== MSJ_VIEJO ? cfg.mensajeCliente : null;
+  if (propio) return propio
+    .replace(/\{nombre\}/g, nombre).replace(/\{mascota\}/g, c.mascota || "su peludo")
+    .replace(/\{producto\}/g, c.producto || "alimento").replace(/\{dias\}/g, String(c.desde))
+    .replace(/\{puntos\}/g, c.puntos != null ? String(c.puntos) : "");
+  const de = c.mascota ? ` de ${c.mascota}` : "";
+  const prod = c.producto ? `el ${c.producto}` : "el alimento";
+  let t = c.atraso > Math.max(3, c.cadencia * 0.25)
+    ? `Hola ${nombre}, le escribimos de Patas CR. Hace rato no le vemos por aquí. ¿Cómo va ${c.mascota || "su peludo"} con ${prod}? Si quiere se lo apartamos hoy o se lo llevamos en la ruta.`
+    : `Hola ${nombre}, le escribimos de Patas CR. Ya van ${c.desde} días desde ${prod}${de}, así que ya se le debe estar acabando. ¿Se lo apartamos o se lo llevamos en la ruta?`;
+  if (c.puntos != null && c.puntos > 0) t += ` Por cierto, ya lleva ${c.puntos.toLocaleString("es-CR")} puntos en el Club Patas.`;
+  return t;
+}
+
+/* ya se le escribió después de su última compra: sale de la lista de hoy */
+const marcarEscrito = (guardar, c) => guardar("config", { id: "general", contactos: { [c.clave]: hoyISO() } });
+const yaEscrito = (c, cfg) => {
+  const f = cfg && cfg.contactos && cfg.contactos[c.clave];
+  return !!f && f >= c.ultima;
+};
+
 function costoDeVenta(p, monto, mayoreo) {
   if (!p || monto <= 0) return null;
   const costoKilo = p.peso > 0 ? p.costo / p.peso : 0;
@@ -680,7 +778,7 @@ function App() {
           {tab === "dinero" && <Dinero ventas={ventas} gastos={gastos} cierres={cierres} movs={movs} precios={precios} enlaces={enlaces} fijos={fijos} cfg={cfg} guardar={guardar} borrar={borrar} aviso={aviso} usuario={sesion.email} />}
           {tab === "analisis" && <Analisis ventas={ventas} gastos={gastos} precios={precios} enlaces={enlaces} cierres={cierres} cfg={cfg} />}
           {tab === "precios" && <Precios precios={precios} enlaces={enlaces} gastos={gastos} cfg={cfg} guardar={guardar} borrar={borrar} aviso={aviso} usuario={sesion.email} />}
-          {tab === "reportes" && <Reportes ventas={ventas} gastos={gastos} precios={precios} fijos={fijos} enlaces={enlaces} cierres={cierres} movs={movs} cfg={cfg} guardar={guardar} borrar={borrar} aviso={aviso} correo={sesion.email} />}
+          {tab === "reportes" && <Reportes club={clientes} ventas={ventas} gastos={gastos} precios={precios} fijos={fijos} enlaces={enlaces} cierres={cierres} movs={movs} cfg={cfg} guardar={guardar} borrar={borrar} aviso={aviso} correo={sesion.email} />}
           </Limite>
         </main>
       </div>
@@ -776,10 +874,72 @@ function Login({ aviso, toast }) {
 }
 
 /* ================= REGISTRAR ================= */
+/* Hoy le toca: una sola fila arriba del registro. No empuja el formulario;
+   la lista abre en un modal. Al tocar WhatsApp queda anotado y sale de la lista
+   hasta que esa persona vuelva a comprar. */
+function HoyLeToca({ ventas, clientes, cfg, guardar }) {
+  const [abierto, setAbierto] = useState(false);
+  const radar = useMemo(() => radarClientes(ventas, clientes, cfg), [ventas, clientes, cfg]);
+  const toca = (c) => c.faltan <= 2 && c.atraso <= Math.max(14, c.cadencia * 2);
+  const pend = radar.filter((c) => toca(c) && !yaEscrito(c, cfg));
+  const fijos = pend.filter((c) => c.fuente === "historial").sort((a, b) => a.faltan - b.faltan);
+  const nuevos = pend.filter((c) => c.fuente === "estimado").sort((a, b) => a.faltan - b.faltan);
+  const hoy = hoyISO();
+  const escritosHoy = radar.filter((c) => cfg.contactos && cfg.contactos[c.clave] === hoy && yaEscrito(c, cfg));
+  const plata = pend.reduce((a, c) => a + c.ticket, 0);
+  if (!pend.length && !escritosHoy.length) return null;
+
+  const nota = (c) => c.faltan > 0 ? `en ${c.faltan} día${c.faltan === 1 ? "" : "s"}` : c.faltan === 0 ? "hoy" : `${-c.faltan} días tarde`;
+  const fila = (c, k) => <FilaCliente key={k + c.clave} c={c} cfg={cfg} nota={nota(c)} escrito={yaEscrito(c, cfg)} onEscrito={(x) => marcarEscrito(guardar, x)} />;
+
+  return (
+    <React.Fragment>
+      <button onClick={() => setAbierto(true)}
+        className="w-full flex items-center justify-between gap-3 px-3 min-h-[48px] mb-3 rounded-[8px] border border-[var(--line-strong)] bg-white text-left">
+        <span className="text-[13px]">
+          {pend.length ? <>★ Hoy le toca escribirle a <span className="f-mono">{pend.length}</span></> : <>○ Ya les escribiste a todos los de hoy</>}
+        </span>
+        <span className="f-mono text-[12px] text-[var(--muted)] shrink-0">{pend.length ? C(Math.round(plata)) : `${escritosHoy.length} escritos`}</span>
+      </button>
+
+      {abierto && (
+        <Modal title="Hoy le toca" onClose={() => setAbierto(false)}>
+          <p className="text-[12px] text-[var(--muted)] leading-relaxed mb-3">
+            Gente a la que se le está acabando el alimento, según cada cuánto compra. Tocá el nombre, revisá el mensaje y mandalo. Sale de la lista hasta que vuelva a comprar.
+          </p>
+          {fijos.length > 0 && (
+            <React.Fragment>
+              <div className="f-head text-[10px] text-[var(--muted)] mb-1">★ Clientes fijos</div>
+              {fijos.map((c) => fila(c, "f"))}
+            </React.Fragment>
+          )}
+          {nuevos.length > 0 && (
+            <React.Fragment>
+              <div className="f-head text-[10px] text-[var(--muted)] mb-1 mt-4 pt-3 border-t border-[var(--line)]">◐ Primera compra · para que vuelvan</div>
+              <p className="text-[11px] text-[var(--muted)] leading-relaxed mb-1">
+                Compraron una sola vez. La fecha se estima con los kilos que llevaron y {String(num(cfg.kgDiaRef) > 0 ? num(cfg.kgDiaRef) : 0.3).replace(".", ",")} kg por día. Se cambia en Ajustes.
+              </p>
+              {nuevos.map((c) => fila(c, "n"))}
+            </React.Fragment>
+          )}
+          {escritosHoy.length > 0 && (
+            <React.Fragment>
+              <div className="f-head text-[10px] text-[var(--muted)] mb-1 mt-4 pt-3 border-t border-[var(--line)]">○ Escritos hoy</div>
+              {escritosHoy.map((c) => fila(c, "e"))}
+            </React.Fragment>
+          )}
+          <Linea label="Compra típica de los pendientes" val={C(Math.round(plata))} />
+        </Modal>
+      )}
+    </React.Fragment>
+  );
+}
+
 function Registrar({ clientes, ventas, gastos, fijos, precios, enlaces, cierres, cfg, guardar, borrar, aviso, usuario }) {
   const [modo, setModo] = useState("venta");
   return (
     <div>
+      <HoyLeToca ventas={ventas} clientes={clientes} cfg={cfg} guardar={guardar} />
       <div className="grid grid-cols-2 gap-1.5 mb-3">
         {[["venta","Entra plata"],["gasto","Sale plata"]].map(([id,l]) => (
           <button key={id} onClick={() => setModo(id)} className={"py-2.5 rounded-[8px] border text-sm font-medium " + (modo === id ? "bg-[var(--ink)] text-white border-[var(--ink)]" : "bg-white border-[var(--line-strong)] text-[var(--muted)]")}>{l}</button>
@@ -3814,30 +3974,29 @@ const RAZONES = [
    y guarda la diferencia: eso es merma, robo o error de registro. */
 /* Fila de cliente con el mensaje listo para WhatsApp. El texto se puede editar
    antes de mandarlo: un mensaje calcado se nota y no funciona. */
-function FilaCliente({ c, cfg, nota }) {
+function FilaCliente({ c, cfg, nota, onEscrito, escrito }) {
   const [abierto, setAbierto] = useState(false);
-  const plantilla = (cfg && cfg.mensajeCliente) ||
-    "Hola {nombre}, le escribo de Patas CR. ¿Cómo va con el alimento? Si ya se le está acabando le tengo listo el pedido.";
-  const [txt, setTxt] = useState(plantilla.replace("{nombre}", (c.nombre||"").split(" ")[0]));
+  const [txt, setTxt] = useState(() => mensajeRecompra(c, cfg));
 
   return (
-    <div className="py-1.5 border-b border-[var(--line)] last:border-0">
+    <div className={"py-1.5 border-b border-[var(--line)] last:border-0 " + (escrito ? "opacity-60" : "")}>
       <button onClick={()=>setAbierto(!abierto)} className="w-full flex justify-between items-baseline gap-2 text-left min-h-[44px]">
         <div className="min-w-0">
-          <div className="text-sm truncate">{c.nombre}</div>
+          <div className="text-sm truncate">{escrito ? "○ " : ""}{c.nombre}{c.mascota ? " · " + c.mascota : ""}</div>
+          {c.producto && <div className="text-[12px] text-[var(--muted)] truncate">{c.producto}</div>}
           <div className="text-[11px] text-[var(--muted)] f-mono">
-            compra cada {c.cadencia} días · última hace {c.desde} · {C(Math.round(c.ticket))} típico
+            {c.fuente === "estimado" ? `◐ 1 compra · estimado cada ${c.cadencia} días` : `compra cada ${c.cadencia} días`} · última hace {c.desde} · {C(Math.round(c.ticket))} típico
           </div>
         </div>
-        <span className="f-mono text-[12px] shrink-0">{nota}</span>
+        <span className="f-mono text-[12px] shrink-0">{escrito ? "escrito" : nota}</span>
       </button>
 
       {abierto && (
         <div className="mt-2 pl-1">
-          <textarea value={txt} onChange={(e)=>setTxt(e.target.value)} rows={3}
+          <textarea value={txt} onChange={(e)=>setTxt(e.target.value)} rows={4}
             className="w-full px-3 py-2 rounded-[8px] border border-[var(--line-strong)] bg-white text-[13px] leading-relaxed" />
           <div className="flex gap-2 mt-2">
-            <a href={waLink(c.tel || "", txt)} target="_blank" rel="noreferrer"
+            <a href={waLink(c.tel || "", txt)} target="_blank" rel="noreferrer" onClick={()=>{ onEscrito && onEscrito(c); }}
               className="f-head flex-1 inline-flex items-center justify-center text-[10px] min-h-[44px] rounded-[8px] border bg-[var(--signal)] text-white border-[var(--signal)]">
               Abrir WhatsApp
             </a>
@@ -4914,7 +5073,7 @@ function Analisis({ ventas, gastos, precios, enlaces, cierres, cfg }) {
 }
 
 /* ================= REPORTES ================= */
-function Reportes({ ventas, gastos, precios, fijos, enlaces, cierres, movs, cfg, guardar, borrar, aviso, correo }) {
+function Reportes({ ventas, gastos, precios, fijos, enlaces, cierres, movs, cfg, guardar, borrar, aviso, correo, club }) {
   const [ajustes, setAjustes] = useState(false);
   const [verEnlaces, setVerEnlaces] = useState(false);
   const [detalle, setDetalle] = useState(false);
@@ -5003,33 +5162,7 @@ function Reportes({ ventas, gastos, precios, fijos, enlaces, cierres, movs, cfg,
 
   /* Cadencia por mediana, no promedio: una compra atípica —un saco de más antes
      de un viaje— corre el promedio y manda al cliente a la lista equivocada. */
-  const clientes = useMemo(()=>{
-    const m = {};
-    ventas.filter((v)=>v.cliente).forEach((v)=>{
-      const k = aliasDe(v.cliente, cfg);
-      if (!m[k]) m[k] = { nombre: v.cliente, clave: k, fechas: [], monto: 0, tel: null };
-      m[k].fechas.push(v.fecha); m[k].monto += v.monto;
-      if (!m[k].tel && v.telefono) m[k].tel = v.telefono;
-    });
-    const hoyStr = hoyISO();
-    return Object.values(m)
-      .map((c)=>{
-        const f = [...new Set(c.fechas)].sort();
-        if (f.length < 2) return null;
-        const huecos = [];
-        for (let i=1; i<f.length; i++) huecos.push(diasEntre(f[i], f[i-1]));
-        huecos.sort((a,b)=>a-b);
-        const mitad = Math.floor(huecos.length/2);
-        const cadencia = Math.round(huecos.length % 2 ? huecos[mitad] : (huecos[mitad-1]+huecos[mitad])/2);
-        const ultima = f[f.length-1];
-        const desde = diasEntre(hoyStr, ultima);
-        return { ...c, compras: f.length, cadencia, ultima, desde,
-          faltan: cadencia - desde,
-          atraso: desde - cadencia,
-          ticket: c.monto/c.fechas.length };
-      })
-      .filter((c)=>c && c.cadencia >= 5 && c.desde < 180);
-  }, [ventas, cfg]);
+  const clientes = useMemo(()=>radarClientes(ventas, club, cfg).filter((c)=>c.fuente === "historial"), [ventas, club, cfg]);
 
   const porVolver = useMemo(()=>
     clientes.filter((c)=>c.desde > c.cadencia * 1.25).sort((a,b)=>b.atraso-a.atraso),
@@ -5349,7 +5482,7 @@ function Reportes({ ventas, gastos, precios, fijos, enlaces, cierres, movs, cfg,
             <React.Fragment>
               <div className="f-head text-[10px] text-[var(--muted)] mb-1.5">◐ Le toca en los próximos 7 días</div>
               {porTocar.slice(0,12).map((c,i)=>(
-                <FilaCliente key={"t"+i} c={c} cfg={cfg}
+                <FilaCliente key={"t"+i} c={c} cfg={cfg} escrito={yaEscrito(c, cfg)} onEscrito={(x)=>marcarEscrito(guardar, x)}
                   nota={c.faltan === 0 ? "le toca hoy" : `le toca en ${c.faltan} día${c.faltan===1?"":"s"}`} />
               ))}
             </React.Fragment>
@@ -5361,7 +5494,7 @@ function Reportes({ ventas, gastos, precios, fijos, enlaces, cierres, movs, cfg,
                 ● Ya deberían haber vuelto
               </div>
               {porVolver.slice(0,15).map((c,i)=>(
-                <FilaCliente key={"v"+i} c={c} cfg={cfg} nota={`${c.atraso} días tarde`} />
+                <FilaCliente key={"v"+i} c={c} cfg={cfg} escrito={yaEscrito(c, cfg)} onEscrito={(x)=>marcarEscrito(guardar, x)} nota={`${c.atraso} días tarde`} />
               ))}
               <p className="text-[12px] text-[var(--muted)] mt-2 leading-relaxed">
                 Son {C(porVolver.reduce((a,c)=>a+c.ticket,0))} en compras que no llegaron.
@@ -5587,11 +5720,18 @@ function AjustesModal({ cfg, guardar, onClose }) {
         <div className="mb-3">
           <Lbl>Mensaje para clientes</Lbl>
           <textarea
-            value={f.mensajeCliente || "Hola {nombre}, le escribo de Patas CR. ¿Cómo va con el alimento? Si ya se le está acabando le tengo listo el pedido."}
+            value={f.mensajeCliente && f.mensajeCliente !== MSJ_VIEJO ? f.mensajeCliente : ""}
+            placeholder="Se arma solo con lo que compró cada cliente"
             onChange={(e)=>setF({...f, mensajeCliente:e.target.value})}
             rows={3}
             className="w-full px-3 py-2 rounded-[8px] border border-[var(--line-strong)] bg-white text-[13px] leading-relaxed" />
-          <p className="text-[11px] text-[var(--muted)] mt-1">Se usa como base en el botón de WhatsApp. <span className="f-mono">{"{nombre}"}</span> se reemplaza por el primer nombre. Igual se puede editar antes de mandarlo.</p>
+          <p className="text-[11px] text-[var(--muted)] mt-1">Vacío, el mensaje se arma solo con el producto, la mascota, los días y los puntos. Si escribís uno propio, podés usar <span className="f-mono">{"{nombre} {mascota} {producto} {dias} {puntos}"}</span>. Igual se puede editar antes de mandarlo.</p>
+        </div>
+
+        <div className="mb-3">
+          <Lbl>Consumo de referencia, kg por día</Lbl>
+          <Inp inputMode="decimal" value={f.kgDiaRef != null ? String(f.kgDiaRef) : "0.3"} onChange={(e)=>setF({...f, kgDiaRef: e.target.value})} />
+          <p className="text-[11px] text-[var(--muted)] mt-1">Para el que compró una sola vez: con los kilos que llevó se calcula cuándo se le acaba. Un perro mediano come unos 0,3 kg al día.</p>
         </div>
 
         <button onClick={()=>setF({...f, noSubirPrecios: !f.noSubirPrecios})} aria-pressed={!!f.noSubirPrecios}
