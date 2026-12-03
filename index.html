@@ -403,7 +403,8 @@ const productoDeVenta = (v) => {
 
 function radarClientes(ventas, club, cfg) {
   const porId = {}, porNom = {};
-  (club || []).filter((c) => c.estado !== "DELETED").forEach((c) => {
+  const activos = (club || []).filter((c) => c.estado !== "DELETED");
+  activos.forEach((c) => {
     porId[c.id] = c;
     const k = aliasDe(c.nombre, cfg);
     porNom[k] = porNom[k] === undefined ? c : null;   /* dos con el mismo nombre: no se adivina */
@@ -424,7 +425,14 @@ function radarClientes(ventas, club, cfg) {
 
   const hoyStr = hoyISO();
   return Object.values(m).map((c) => {
-    const socio = c.socio || porNom[c.clave] || null;
+    const vinc = cfg && cfg.vinculos && cfg.vinculos[c.clave];
+    let socio = c.socio || (vinc && porId[vinc]) || porNom[c.clave] || null;
+    if (!socio) {
+      /* "Mónica Cruz" en la venta y "Mónica Cruz Solano" en el Club: si hay un
+         solo socio así de parecido, es esa persona */
+      const parecidos = activos.filter((s) => similitud(c.nombre, s.nombre) >= 0.66);
+      if (parecidos.length === 1) socio = parecidos[0];
+    }
     const vs = c.ventas.sort((a, b) => (a.fecha < b.fecha ? -1 : 1));
     const f = [...new Set(vs.map((v) => v.fecha))].sort();
     const ultima = f[f.length - 1];
@@ -446,7 +454,8 @@ function radarClientes(ventas, club, cfg) {
     return {
       clave: c.clave,
       nombre: c.nombre,
-      tel: c.tel || (socio && socio.celular) || null,
+      tel: (cfg && cfg.telefonos && cfg.telefonos[c.clave]) || c.tel || (socio && socio.celular) || null,
+      socioId: socio ? socio.id : null,
       mascota: (socio && socio.mascota) || "",
       puntos: socio ? num(socio.puntos) : null,
       correo: (socio && socio.correo) || "",
@@ -890,7 +899,7 @@ function HoyLeToca({ ventas, clientes, cfg, guardar }) {
   if (!pend.length && !escritosHoy.length) return null;
 
   const nota = (c) => c.faltan > 0 ? `en ${c.faltan} día${c.faltan === 1 ? "" : "s"}` : c.faltan === 0 ? "hoy" : `${-c.faltan} días tarde`;
-  const fila = (c, k) => <FilaCliente key={k + c.clave} c={c} cfg={cfg} nota={nota(c)} escrito={yaEscrito(c, cfg)} onEscrito={(x) => marcarEscrito(guardar, x)} />;
+  const fila = (c, k) => <FilaCliente key={k + c.clave} c={c} cfg={cfg} club={clientes} guardar={guardar} nota={nota(c)} escrito={yaEscrito(c, cfg)} onEscrito={(x) => marcarEscrito(guardar, x)} />;
 
   return (
     <React.Fragment>
@@ -3974,9 +3983,24 @@ const RAZONES = [
    y guarda la diferencia: eso es merma, robo o error de registro. */
 /* Fila de cliente con el mensaje listo para WhatsApp. El texto se puede editar
    antes de mandarlo: un mensaje calcado se nota y no funciona. */
-function FilaCliente({ c, cfg, nota, onEscrito, escrito }) {
+function FilaCliente({ c, cfg, nota, onEscrito, escrito, club, guardar }) {
   const [abierto, setAbierto] = useState(false);
   const [txt, setTxt] = useState(() => mensajeRecompra(c, cfg));
+  const [numero, setNumero] = useState("");
+  const telOk = String(c.tel || "").replace(/\D/g, "").length >= 8;
+  /* socios del Club con nombre parecido y celular, para ligarlos con un toque */
+  const sugeridos = useMemo(() => telOk ? [] : (club || [])
+    .filter((s) => s.estado !== "DELETED" && s.celular)
+    .map((s) => ({ s, score: Math.max(similitud(c.nombre, s.nombre), similitud(c.nombre, s.mascota || "")) }))
+    .filter((x) => x.score >= 0.34)
+    .sort((a, b) => b.score - a.score).slice(0, 3).map((x) => x.s), [club, c.nombre, telOk]);
+  const ligar = (s) => guardar && guardar("config", { id: "general", vinculos: { [c.clave]: s.id } });
+  const guardarNumero = () => {
+    const t = numero.replace(/\D/g, "");
+    if (t.length < 8 || !guardar) return;
+    guardar("config", { id: "general", telefonos: { [c.clave]: t } });
+    setNumero("");
+  };
 
   return (
     <div className={"py-1.5 border-b border-[var(--line)] last:border-0 " + (escrito ? "opacity-60" : "")}>
@@ -3995,17 +4019,35 @@ function FilaCliente({ c, cfg, nota, onEscrito, escrito }) {
         <div className="mt-2 pl-1">
           <textarea value={txt} onChange={(e)=>setTxt(e.target.value)} rows={4}
             className="w-full px-3 py-2 rounded-[8px] border border-[var(--line-strong)] bg-white text-[13px] leading-relaxed" />
-          <div className="flex gap-2 mt-2">
-            <a href={waLink(c.tel || "", txt)} target="_blank" rel="noreferrer" onClick={()=>{ onEscrito && onEscrito(c); }}
-              className="f-head flex-1 inline-flex items-center justify-center text-[10px] min-h-[44px] rounded-[8px] border bg-[var(--signal)] text-white border-[var(--signal)]">
-              Abrir WhatsApp
-            </a>
-            <Btn kind="ghost" className="tap-44 px-3" onClick={()=>{ navigator.clipboard && navigator.clipboard.writeText(txt); }}>Copiar</Btn>
-          </div>
-          {!c.tel && (
-            <p className="text-[11px] text-[var(--muted)] mt-1.5 leading-relaxed">
-              ◐ No hay teléfono guardado de esta persona. WhatsApp abre sin número: pegá el mensaje en el chat.
-            </p>
+          {telOk ? (
+            <div className="flex gap-2 mt-2">
+              <a href={waLink(c.tel, txt)} target="_blank" rel="noreferrer" onClick={()=>{ onEscrito && onEscrito(c); }}
+                className="f-head flex-1 inline-flex items-center justify-center text-[10px] min-h-[48px] rounded-[8px] border bg-[var(--signal)] text-white border-[var(--signal)]">
+                Abrir chat · <span className="f-mono ml-1">{String(c.tel).replace(/\D/g, "").slice(-8)}</span>
+              </a>
+              <Btn kind="ghost" className="tap-44 px-3" onClick={()=>{ navigator.clipboard && navigator.clipboard.writeText(txt); }}>Copiar</Btn>
+            </div>
+          ) : (
+            <div className="mt-2 border border-[var(--attention)] rounded-[8px] p-3">
+              <div className="f-head text-[10px] mb-2">◐ No tengo el número de esta persona</div>
+              {sugeridos.length > 0 && (
+                <React.Fragment>
+                  <p className="text-[12px] text-[var(--muted)] mb-1.5">¿Es alguna de estas personas del Club?</p>
+                  {sugeridos.map((s) => (
+                    <button key={s.id} onClick={() => ligar(s)}
+                      className="w-full text-left px-3 min-h-[48px] mb-1.5 rounded-[8px] border border-[var(--line-strong)] bg-white text-[13px]">
+                      {s.nombre}{s.mascota ? " · " + s.mascota : ""} <span className="f-mono text-[12px] text-[var(--muted)]">{String(s.celular).replace(/\D/g, "").slice(-8)}</span>
+                    </button>
+                  ))}
+                  <p className="text-[12px] text-[var(--muted)] mt-2 mb-1.5">Si no es ninguna, escribí el número:</p>
+                </React.Fragment>
+              )}
+              <div className="flex gap-2">
+                <Inp type="tel" inputMode="numeric" placeholder="8888 7777" value={numero} onChange={(e)=>setNumero(e.target.value)} />
+                <Btn kind="signal" className="px-3 shrink-0" disabled={numero.replace(/\D/g, "").length < 8} onClick={guardarNumero}>Guardar</Btn>
+              </div>
+              <p className="text-[11px] text-[var(--muted)] mt-1.5">Se guarda una vez y queda para las próximas.</p>
+            </div>
           )}
         </div>
       )}
@@ -5482,7 +5524,7 @@ function Reportes({ ventas, gastos, precios, fijos, enlaces, cierres, movs, cfg,
             <React.Fragment>
               <div className="f-head text-[10px] text-[var(--muted)] mb-1.5">◐ Le toca en los próximos 7 días</div>
               {porTocar.slice(0,12).map((c,i)=>(
-                <FilaCliente key={"t"+i} c={c} cfg={cfg} escrito={yaEscrito(c, cfg)} onEscrito={(x)=>marcarEscrito(guardar, x)}
+                <FilaCliente key={"t"+i} c={c} cfg={cfg} club={club} guardar={guardar} escrito={yaEscrito(c, cfg)} onEscrito={(x)=>marcarEscrito(guardar, x)}
                   nota={c.faltan === 0 ? "le toca hoy" : `le toca en ${c.faltan} día${c.faltan===1?"":"s"}`} />
               ))}
             </React.Fragment>
@@ -5494,7 +5536,7 @@ function Reportes({ ventas, gastos, precios, fijos, enlaces, cierres, movs, cfg,
                 ● Ya deberían haber vuelto
               </div>
               {porVolver.slice(0,15).map((c,i)=>(
-                <FilaCliente key={"v"+i} c={c} cfg={cfg} escrito={yaEscrito(c, cfg)} onEscrito={(x)=>marcarEscrito(guardar, x)} nota={`${c.atraso} días tarde`} />
+                <FilaCliente key={"v"+i} c={c} cfg={cfg} club={club} guardar={guardar} escrito={yaEscrito(c, cfg)} onEscrito={(x)=>marcarEscrito(guardar, x)} nota={`${c.atraso} días tarde`} />
               ))}
               <p className="text-[12px] text-[var(--muted)] mt-2 leading-relaxed">
                 Son {C(porVolver.reduce((a,c)=>a+c.ticket,0))} en compras que no llegaron.
