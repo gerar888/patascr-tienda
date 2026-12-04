@@ -176,6 +176,27 @@ exports.asignarPuntos = onDocumentCreated(
   }
 );
 
+/* ---------- agentes (ver agentes.js) ---------- */
+const { correrAgentes } = require("./agentes");
+const ANTHROPIC_API_KEY = defineSecret("ANTHROPIC_API_KEY");
+const OPC_AGENTES = { region: REGION, secrets: [ANTHROPIC_API_KEY], timeoutSeconds: 540, memory: "512MiB" };
+
+/* todas las mañanas a las 6, antes de abrir */
+exports.agentesDiario = onSchedule(
+  { ...OPC_AGENTES, schedule: "0 6 * * *", timeZone: "America/Costa_Rica" },
+  async () => { await correrAgentes({ col, apiKey: ANTHROPIC_API_KEY.value().trim(), origen: "diario" }); }
+);
+
+/* botón "Pedir informe ahora" en la pantalla Agentes */
+exports.agentesAhora = onCall(OPC_AGENTES, async (req) => {
+  if (!req.auth) throw new HttpsError("unauthenticated", "Hay que entrar a la app primero.");
+  try {
+    return await correrAgentes({ col, apiKey: ANTHROPIC_API_KEY.value().trim(), origen: req.auth.token.email || "app" });
+  } catch (e) {
+    throw new HttpsError("internal", String(e.message || e));
+  }
+});
+
 /* Si se borra una venta que ya había sumado puntos, se le rebajan en PassKit. */
 exports.quitarPuntos = onDocumentDeleted(
   { region: REGION, secrets: SECRETOS, database: BASE_DATOS, document: `tiendas/${TIENDA}/ventas/{ventaId}` },

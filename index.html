@@ -566,8 +566,194 @@ class Limite extends React.Component {
 }
 
 /* ================= App ================= */
+/* ================= AGENTES =================
+   Lee tiendas/patascr/agentes/{fecha}, que escriben las Cloud Functions de functions/agentes.js.
+   Los agentes proponen; aquí Gerardo marca qué hizo y qué descartó, y el Gerente lo lee al día siguiente. */
+const URGENCIA = { alta: "★ urgente", media: "◐ pronto", baja: "○ puede esperar" };
+const IMPACTO = { alta: "★ impacto alto", media: "◐ impacto medio", baja: "○ impacto bajo" };
+const AREA = { compras: "Compras", club: "Club", tienda: "Tienda", web: "Web" };
+const waLink = (cel, texto) => {
+  let d = String(cel || "").replace(/\D/g, "");
+  if (d.length === 8) d = "506" + d;
+  return d ? `https://wa.me/${d}?text=${encodeURIComponent(texto)}` : null;
+};
+
+function Decision({ valor, onMarcar }) {
+  if (valor) return (
+    <div className="flex items-center justify-between gap-2 mt-2">
+      <span className="text-[12px] text-[var(--muted)]">{valor === "hecho" ? "○ hecho" : "— descartado"}</span>
+      <button className="f-head tap-44 text-[11px] text-[var(--muted)] px-2" onClick={() => onMarcar(null)}>Deshacer</button>
+    </div>
+  );
+  return (
+    <div className="grid grid-cols-2 gap-2 mt-2">
+      <Btn kind="ghost" onClick={() => onMarcar("hecho")}>Hecho</Btn>
+      <Btn kind="ghost" onClick={() => onMarcar("descartado")}>Descartar</Btn>
+    </div>
+  );
+}
+
+function Agentes({ informes, guardar, aviso }) {
+  const lista = useMemo(() => [...informes].sort((a, b) => (b.fecha || "").localeCompare(a.fecha || "")), [informes]);
+  const [fecha, setFecha] = useState(null);
+  const [pidiendo, setPidiendo] = useState(false);
+  const inf = lista.find((x) => x.fecha === fecha) || lista[0];
+  const dec = (inf && inf.decisiones) || {};
+
+  const marcar = (k, v) => guardar("agentes", { id: inf.id, decisiones: { ...dec, [k]: v } });
+
+  const pedir = async () => {
+    setPidiendo(true);
+    try {
+      await window.FB.llamar("agentesAhora");
+      aviso("Informe listo");
+    } catch (e) {
+      /* la corrida tarda un par de minutos; si el navegador se cansa de esperar, la función sigue sola */
+      if (/deadline/i.test(e.code || "")) aviso("Siguen trabajando; el informe aparece aquí solo");
+      else aviso("No se pudo pedir el informe: " + (e.message || e.code));
+    } finally { setPidiendo(false); }
+  };
+
+  const estado = !inf ? null
+    : inf.estado === "listo" ? "○ informe listo"
+    : inf.estado === "trabajando" ? "◐ los agentes están trabajando"
+    : "● la última corrida falló";
+
+  return (
+    <div className="space-y-3">
+      <Card className="p-4">
+        <div className="flex items-baseline justify-between gap-3">
+          <span className="f-head text-[11px]">Agentes · {inf ? fmtFecha(inf.fecha) : "sin informes"}</span>
+          {estado && <span className="text-[12px] text-[var(--muted)]">{estado}</span>}
+        </div>
+        <p className="text-[12px] text-[var(--muted)] leading-relaxed mt-1.5">
+          Compras, Club y Gerente revisan las ventas todas las mañanas a las 6. Proponen; vos decidís.
+        </p>
+        {inf && inf.estado === "error" && <p className="f-mono text-[11px] text-[var(--muted)] mt-2 break-words">{inf.error}</p>}
+        {lista.length > 1 && (
+          <div className="flex gap-2 overflow-x-auto mt-3 pb-1">
+            {lista.slice(0, 7).map((x) => (
+              <Chip key={x.id} activo={inf && x.id === inf.id} onClick={() => setFecha(x.fecha)}>{fmtFecha(x.fecha)}</Chip>
+            ))}
+          </div>
+        )}
+        <Btn kind="signal" className="w-full mt-3" disabled={pidiendo || (inf && inf.estado === "trabajando")} onClick={pedir}>
+          {pidiendo ? "Trabajando…" : "Pedir informe ahora"}
+        </Btn>
+      </Card>
+
+      {!inf && <Card className="p-4 text-[13px] text-[var(--muted)]">todavía no hay informes. El primero sale mañana a las 6, o pedilo con el botón.</Card>}
+
+      {inf && inf.gerente && (
+        <Card className="p-4">
+          <div className="f-head text-[11px] mb-1.5">Gerente</div>
+          <p className="text-[15px] font-medium leading-snug">{inf.gerente.titular}</p>
+          <div className="mt-3 pt-3 border-t border-[var(--line)]">
+            <Linea label="Meta propuesta para la semana" val={C(Math.round(inf.gerente.metaSemana.monto))} fuerte />
+            <p className="text-[12px] text-[var(--muted)] leading-relaxed mt-1">{inf.gerente.metaSemana.razon}</p>
+          </div>
+          <div className="mt-3 space-y-3">
+            {inf.gerente.prioridades.map((p, i) => (
+              <div key={i} className="pt-3 border-t border-[var(--line)]">
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="f-head text-[10px] text-[var(--muted)]">{i + 1} · {AREA[p.area] || p.area}</span>
+                  <span className="text-[11px] text-[var(--muted)]">{IMPACTO[p.impacto]}</span>
+                </div>
+                <div className="text-[14px] font-medium mt-0.5">{p.accion}</div>
+                <p className="text-[12px] text-[var(--muted)] leading-relaxed">{p.porque}</p>
+                <Decision valor={dec["g" + i]} onMarcar={(v) => marcar("g" + i, v)} />
+              </div>
+            ))}
+          </div>
+          {inf.gerente.conflictos.length > 0 && (
+            <div className="mt-3 pt-3 border-t border-[var(--line)]">
+              <Lbl>Choques entre agentes</Lbl>
+              {inf.gerente.conflictos.map((c, i) => <p key={i} className="text-[12px] leading-relaxed">◐ {c}</p>)}
+            </div>
+          )}
+          {inf.gerente.revision && (
+            <div className="mt-3 pt-3 border-t border-[var(--line)]">
+              <Lbl>Lo que pasó con lo recomendado antes</Lbl>
+              <p className="text-[12px] leading-relaxed">{inf.gerente.revision}</p>
+            </div>
+          )}
+        </Card>
+      )}
+
+      {inf && inf.compras && (
+        <Card className="p-4">
+          <div className="f-head text-[11px] mb-1.5">Compras · qué pedir</div>
+          <p className="text-[13px] leading-relaxed">{inf.compras.resumen}</p>
+          <div className="mt-2 space-y-3">
+            {inf.compras.pedidos.map((p, i) => (
+              <div key={i} className="pt-3 border-t border-[var(--line)]">
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="text-[14px] font-medium">{p.producto}</span>
+                  <span className="text-[11px] text-[var(--muted)] whitespace-nowrap">{URGENCIA[p.urgencia]}</span>
+                </div>
+                <div className="f-mono text-[13px] mt-0.5">{p.cantidad}</div>
+                <div className="text-[12px] text-[var(--muted)]">{[p.proveedor, p.cuando].filter(Boolean).join(" · ")}</div>
+                <p className="text-[12px] text-[var(--muted)] leading-relaxed mt-0.5">{p.motivo}</p>
+                <Decision valor={dec["p" + i]} onMarcar={(v) => marcar("p" + i, v)} />
+              </div>
+            ))}
+          </div>
+          {inf.compras.noPedir.length > 0 && (
+            <div className="mt-3 pt-3 border-t border-[var(--line)]">
+              <Lbl>No reponer por ahora</Lbl>
+              {inf.compras.noPedir.map((x, i) => (
+                <p key={i} className="text-[12px] leading-relaxed"><span className="font-medium">{x.producto}</span> · <span className="text-[var(--muted)]">{x.motivo}</span></p>
+              ))}
+            </div>
+          )}
+        </Card>
+      )}
+
+      {inf && inf.club && (
+        <Card className="p-4">
+          <div className="f-head text-[11px] mb-1.5">Club Patas · a quién escribirle</div>
+          <p className="text-[13px] leading-relaxed">{inf.club.resumen}</p>
+          <div className="mt-2 space-y-3">
+            {inf.club.contactos.map((c) => {
+              const k = "c_" + c.clienteId, link = waLink(c.celular, c.mensaje);
+              return (
+                <div key={c.clienteId} className="pt-3 border-t border-[var(--line)]">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="text-[14px] font-medium">{c.nombre}</span>
+                    <span className="text-[11px] text-[var(--muted)]">{c.prioridad === "alta" ? "★ primero" : c.prioridad === "media" ? "◐ hoy" : "○ si da tiempo"}</span>
+                  </div>
+                  <p className="text-[12px] text-[var(--muted)] leading-relaxed">{c.motivo}</p>
+                  <p className="text-[13px] leading-relaxed mt-1.5 p-2.5 rounded-[8px] border border-[var(--line)] bg-[var(--surface)]">{c.mensaje}</p>
+                  {!dec[k] && (link
+                    ? <a href={link} target="_blank" rel="noopener" onClick={() => marcar(k, "hecho")}
+                        className="f-head inline-flex w-full items-center justify-center min-h-[48px] mt-2 rounded-[8px] border bg-[var(--signal)] text-white border-[var(--signal)]">Abrir WhatsApp</a>
+                    : <p className="text-[12px] text-[var(--muted)] mt-2">◐ sin celular en el Club</p>)}
+                  <Decision valor={dec[k]} onMarcar={(v) => marcar(k, v)} />
+                </div>
+              );
+            })}
+          </div>
+          {inf.club.ideas.length > 0 && (
+            <div className="mt-3 pt-3 border-t border-[var(--line)]">
+              <Lbl>Ideas para el Club</Lbl>
+              {inf.club.ideas.map((x, i) => <p key={i} className="text-[12px] leading-relaxed">○ {x}</p>)}
+            </div>
+          )}
+        </Card>
+      )}
+
+      {inf && inf.uso && (
+        <p className="f-mono text-[11px] text-[var(--muted)] px-1">
+          {inf.uso.entrada.toLocaleString("es-CR")} tokens leídos · {inf.uso.salida.toLocaleString("es-CR")} escritos · ≈ US$ {((inf.uso.entrada * 4 + inf.uso.salida * 20) / 1e6).toFixed(2)} hoy
+        </p>
+      )}
+    </div>
+  );
+}
+
 function App() {
   const [fbListo, setFbListo] = useState(!!window.FB);
+  const [vistaAnalisis, setVistaAnalisis] = useState("agentes");
   const [sesion, setSesion] = useState(undefined);
   const [tab, setTab] = useState("registrar");
   const [toast, setToast] = useState(null);
@@ -590,7 +776,8 @@ function App() {
   const [movs] = useColeccion("movimientos", sesion);
   const [cfgArr] = useColeccion("config", sesion);
   const [clientes] = useColeccion("clientes", sesion);
-  const cfg = { ...CFG_DEF, ...(cfgArr[0] || {}) };
+  const [informes] = useColeccion("agentes", sesion);
+  const cfg ={ ...CFG_DEF, ...(cfgArr[0] || {}) };
   aplicarIVA(cfg);   /* una sola convención de IVA para toda la app */
 
   const aviso = (t) => { setToast(t); setTimeout(() => setToast(null), 2000); };
@@ -678,7 +865,14 @@ function App() {
           {tab === "registrar" && <Registrar clientes={clientes} ventas={ventas} gastos={gastos} fijos={fijos} precios={precios} enlaces={enlaces} cierres={cierres} cfg={cfg} guardar={guardar} borrar={borrar} aviso={aviso} usuario={sesion.email} />}
           {tab === "historial" && <Historial ventas={ventas} gastos={gastos} guardar={guardar} borrar={borrar} aviso={aviso} />}
           {tab === "dinero" && <Dinero ventas={ventas} gastos={gastos} cierres={cierres} movs={movs} precios={precios} enlaces={enlaces} fijos={fijos} cfg={cfg} guardar={guardar} borrar={borrar} aviso={aviso} usuario={sesion.email} />}
-          {tab === "analisis" && <Analisis ventas={ventas} gastos={gastos} precios={precios} enlaces={enlaces} cierres={cierres} cfg={cfg} />}
+          {tab === "analisis" && (
+            <div className="flex gap-2 mb-3">
+              <Chip activo={vistaAnalisis === "agentes"} onClick={() => setVistaAnalisis("agentes")}>Agentes</Chip>
+              <Chip activo={vistaAnalisis === "numeros"} onClick={() => setVistaAnalisis("numeros")}>Números</Chip>
+            </div>
+          )}
+          {tab === "analisis" && vistaAnalisis === "agentes" && <Agentes informes={informes} guardar={guardar} aviso={aviso} />}
+          {tab === "analisis" && vistaAnalisis === "numeros" && <Analisis ventas={ventas} gastos={gastos} precios={precios} enlaces={enlaces} cierres={cierres} cfg={cfg} />}
           {tab === "precios" && <Precios precios={precios} enlaces={enlaces} gastos={gastos} cfg={cfg} guardar={guardar} borrar={borrar} aviso={aviso} usuario={sesion.email} />}
           {tab === "reportes" && <Reportes ventas={ventas} gastos={gastos} precios={precios} fijos={fijos} enlaces={enlaces} cierres={cierres} movs={movs} cfg={cfg} guardar={guardar} borrar={borrar} aviso={aviso} correo={sesion.email} />}
           </Limite>
