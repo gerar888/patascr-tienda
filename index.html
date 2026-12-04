@@ -618,21 +618,23 @@ function cadenciaAlimento(vs) {
 /* Decide si se muestra la tarjeta y arma el mensaje. Devuelve null si no toca.
    venta: la que se acaba de guardar · socio: el cliente del Club tal como estaba
    antes de esta venta · puntosVenta: los de esta venta. */
-function armarGracias(venta, socio, ventas, cfg, puntosVenta) {
+function armarGracias(venta, socio, ventas, cfg, puntosVenta, opts) {
+  const manual = !!(opts && opts.manual);
   if (!venta || !socio) return null;
-  if (cfg.graciasActivo === false) return null;
-  if (socio.optOut) return null;
+  if (!manual && cfg.graciasActivo === false) return null;
+  if (!manual && socio.optOut) return null;
   const tel = socio.celular || (cfg.telefonos && cfg.telefonos[aliasDe(socio.nombre, cfg)]) || "";
   if (!String(tel).replace(/\D/g, "")) return null;
   const minimo = cfg.graciasMin != null ? num(cfg.graciasMin) : 5000;
-  if (num(venta.monto) < minimo) return null;
+  if (!manual && num(venta.monto) < minimo) return null;
   const cada = cfg.graciasDias != null ? num(cfg.graciasDias) : 7;
   const hace = socio.ultimoAgradecimiento ? diasEntre(venta.fecha, String(socio.ultimoAgradecimiento).slice(0, 10)) : null;
-  if (hace != null && hace < cada) return null;
+  if (!manual && hace != null && hace < cada) return null;
 
   const todas = ventasDeSocio(socio, ventas, cfg).filter((v) => v.id !== venta.id).concat([venta]);
   const mascota = mascotaDe(socio.mascota);
-  const total = num(socio.puntos) + num(puntosVenta);
+  /* después de cobrar, PassKit todavía no tiene los puntos de esta venta; desde el historial ya los tiene */
+  const total = num(socio.puntos) + (manual ? 0 : num(puntosVenta));
   const lineas = [`¡Gracias por tu compra, ${primerNombre(socio.nombre)}! 🐾`];
   if (puntosVenta > 0) lineas.push(`Hoy sumaste ${milesCR(puntosVenta)} puntos y ya llevás ${milesCR(total)}.`);
   else lineas.push(`Ya llevás ${milesCR(total)} puntos.`);
@@ -659,7 +661,8 @@ function armarGracias(venta, socio, ventas, cfg, puntosVenta) {
     if (reco) lineas.push(RECO[reco].txt(mascota, ddmm(sumarDias(venta.fecha, 30))));
   }
 
-  const motivo = `Compra ≥ ${C(minimo)} · ` + (hace == null ? "primer mensaje" : `último mensaje hace ${hace} días`);
+  const ultimo = hace == null ? "primer mensaje" : `último mensaje hace ${hace} días`;
+  const motivo = manual ? `Desde el historial · ${ultimo}${socio.optOut ? " · ● pidió no recibir mensajes" : ""}` : `Compra ≥ ${C(minimo)} · ${ultimo}`;
   return { texto: lineas.join("\n"), numero: numeroWA(tel), reco, proxima, motivo, socioId: socio.id };
 }
 
@@ -698,6 +701,18 @@ function GraciasCard({ g, clientes, guardar, onCerrar }) {
       </div>
     </Card>
   );
+}
+
+/* el socio del Club de una venta: por id, o por el nombre si hay uno solo así */
+function socioDeVenta(v, clientes, cfg) {
+  const act = (clientes || []).filter((c) => c.estado !== "DELETED");
+  if (v.clienteId) { const s = act.find((c) => c.id === v.clienteId); if (s) return s; }
+  if (!v.cliente) return null;
+  const k = aliasDe(v.cliente, cfg);
+  const vinc = cfg && cfg.vinculos && cfg.vinculos[k];
+  if (vinc) { const s = act.find((c) => c.id === vinc); if (s) return s; }
+  const igual = act.filter((c) => aliasDe(c.nombre, cfg) === k);
+  return igual.length === 1 ? igual[0] : null;
 }
 
 /* ya se le escribió después de su última compra: sale de la lista de hoy */
@@ -997,7 +1012,7 @@ function App() {
           )}
           <Limite tab={tab}>
           {tab === "registrar" && <Registrar clientes={clientes} ventas={ventas} gastos={gastos} fijos={fijos} precios={precios} enlaces={enlaces} cierres={cierres} cfg={cfg} guardar={guardar} borrar={borrar} aviso={aviso} usuario={sesion.email} />}
-          {tab === "historial" && <Historial ventas={ventas} gastos={gastos} guardar={guardar} borrar={borrar} aviso={aviso} />}
+          {tab === "historial" && <Historial ventas={ventas} gastos={gastos} guardar={guardar} borrar={borrar} aviso={aviso} clientes={clientes} cfg={cfg} />}
           {tab === "dinero" && <Dinero ventas={ventas} gastos={gastos} cierres={cierres} movs={movs} precios={precios} enlaces={enlaces} fijos={fijos} cfg={cfg} guardar={guardar} borrar={borrar} aviso={aviso} usuario={sesion.email} />}
           {tab === "analisis" && <Analisis ventas={ventas} gastos={gastos} precios={precios} enlaces={enlaces} cierres={cierres} cfg={cfg} />}
           {tab === "precios" && <Precios precios={precios} enlaces={enlaces} gastos={gastos} cfg={cfg} guardar={guardar} borrar={borrar} aviso={aviso} usuario={sesion.email} />}
@@ -2296,7 +2311,8 @@ function FijosModal({ fijos, gastos, guardar, borrar, onClose, aviso }) {
 }
 
 /* ================= HISTORIAL ================= */
-function Historial({ ventas, gastos, guardar, borrar, aviso }) {
+function Historial({ ventas, gastos, guardar, borrar, aviso, clientes, cfg }) {
+  const [gracias, setGracias] = useState(null);
   const [q, setQ] = useState(""); const [tipo, setTipo] = useState("todo");
   const [edit, setEdit] = useState(null); const [editG, setEditG] = useState(null);
 
@@ -2346,7 +2362,19 @@ function Historial({ ventas, gastos, guardar, borrar, aviso }) {
         })}
       </div>
 
+      {gracias && (
+        <Modal title="Gracias por WhatsApp" onClose={()=>setGracias(null)}>
+          <GraciasCard key={gracias.ventaId} g={gracias} clientes={clientes} guardar={guardar} onCerrar={()=>setGracias(null)} />
+        </Modal>
+      )}
+
       {edit && <EditarVentaModal v={edit} onClose={()=>setEdit(null)}
+        socio={socioDeVenta(edit, clientes, cfg || {})}
+        onGracias={(s)=>{
+          const g = armarGracias(edit, s, ventas, cfg || {}, num(edit.puntos), { manual: true });
+          setEdit(null);
+          if (g) setGracias({ ...g, ventaId: edit.id }); else aviso("Esta persona no tiene celular en el Club");
+        }}
         onSave={async (nv)=>{ await guardar("ventas", nv); setEdit(null); aviso("Venta actualizada"); }}
         onDelete={async (id)=>{ await borrar("ventas", id); setEdit(null); aviso("Venta eliminada"); }} />}
 
@@ -2357,7 +2385,7 @@ function Historial({ ventas, gastos, guardar, borrar, aviso }) {
   );
 }
 
-function EditarVentaModal({ v, onClose, onSave, onDelete }) {
+function EditarVentaModal({ v, onClose, onSave, onDelete, socio, onGracias }) {
   const [f, setF] = useState({ ...v, monto: String(v.monto) });
   return (
     <Modal title="Editar venta" onClose={onClose}>
@@ -2375,6 +2403,9 @@ function EditarVentaModal({ v, onClose, onSave, onDelete }) {
         <Btn kind="warn" className="flex-1 py-3" onClick={()=>onSave({ ...f, monto: num(f.monto) })}>Guardar</Btn>
         <Btn kind="ghost" onClick={()=>onDelete(f.id)}>Eliminar</Btn>
       </div>
+      {socio && onGracias && (
+        <Btn kind="signal" className="w-full mt-3" onClick={()=>onGracias(socio)}>Enviar gracias por WhatsApp · {primerNombre(socio.nombre)}</Btn>
+      )}
     </Modal>
   );
 }
