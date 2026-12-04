@@ -389,25 +389,18 @@ const waLink = (tel, texto) => {
 };
 
 /* Abre WhatsApp directo en el chat de esa persona con el mensaje escrito.
-   Usa el enlace propio de la app (whatsapp://send), que va directo al chat en
-   celular y en la Mac. Si en 1,5 s la página sigue al frente (no hay app), abre
-   la versión web. Lo que haya que guardar se hace después, para que cerrar la
-   tarjeta no corte el enlace a medio abrir. */
+   · En la compu: WhatsApp Web en /send, que abre ese chat (no la página de
+     inicio). Siempre en la misma pestaña "whatsapp", para no tener dos abiertas.
+   · En el celular: el enlace propio de la app (whatsapp://send).
+   Lo que haya que guardar se hace después, para que cerrar la tarjeta no
+   corte el enlace a medio abrir. */
+const ES_CELULAR = () => /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+  (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 function abrirWhatsApp(numero, texto, despues) {
   const n = String(numero || "").replace(/\D/g, "");
   const t = encodeURIComponent(texto || "");
-  const app = `whatsapp://send?phone=${n}&text=${t}`;
-  const web = `https://api.whatsapp.com/send?phone=${n}&text=${t}`;
-  let salio = false;
-  const vis = () => { if (document.hidden) salio = true; };
-  document.addEventListener("visibilitychange", vis);
-  window.addEventListener("blur", vis);
-  window.location.href = app;
-  setTimeout(() => {
-    document.removeEventListener("visibilitychange", vis);
-    window.removeEventListener("blur", vis);
-    if (!salio && !document.hidden && document.hasFocus()) window.open(web, "_blank");
-  }, 1500);
+  if (ES_CELULAR()) window.location.href = `whatsapp://send?phone=${n}&text=${t}`;
+  else window.open(`https://web.whatsapp.com/send?phone=${n}&text=${t}`, "whatsapp");
   if (despues) setTimeout(despues, 600);
 }
 
