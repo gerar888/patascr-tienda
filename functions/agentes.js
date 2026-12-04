@@ -17,8 +17,6 @@
  *   firebase functions:secrets:set ANTHROPIC_API_KEY
  */
 const Anthropic = require("@anthropic-ai/sdk");
-const { zodOutputFormat } = require("@anthropic-ai/sdk/helpers/zod");
-const { z } = require("zod");
 const logger = require("firebase-functions/logger");
 
 const MODELO = "claude-opus-5-5";
@@ -200,47 +198,50 @@ function metricasVentas({ ventas, cfg }, hoy) {
   };
 }
 
-/* ---------- esquemas de salida ---------- */
-const Prioridad = z.enum(["alta", "media", "baja"]);
+/* ---------- esquemas de salida (JSON Schema escrito a mano) ---------- */
+const texto = (description) => (description ? { type: "string", description } : { type: "string" });
+const lista = (items, description) => (description ? { type: "array", items, description } : { type: "array", items });
+const objeto = (properties) => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
+const PRIORIDAD = { type: "string", enum: ["alta", "media", "baja"] };
 
-const SalidaCompras = z.object({
-  resumen: z.string().describe("Dos o tres frases para Gerardo."),
-  pedidos: z.array(z.object({
-    producto: z.string(),
-    proveedor: z.string().describe("Vacío si no se sabe."),
-    cantidad: z.string().describe("Ej.: '3 sacos de 15 kg'."),
-    cuando: z.string().describe("Ej.: 'esta semana', 'antes del viernes'."),
-    motivo: z.string(),
-    urgencia: Prioridad,
+const SalidaCompras = objeto({
+  resumen: texto("Dos o tres frases para Gerardo."),
+  pedidos: lista(objeto({
+    producto: texto(),
+    proveedor: texto("Vacío si no se sabe."),
+    cantidad: texto("Ej.: '3 sacos de 15 kg'."),
+    cuando: texto("Ej.: 'esta semana', 'antes del viernes'."),
+    motivo: texto(),
+    urgencia: PRIORIDAD,
   })),
-  noPedir: z.array(z.object({ producto: z.string(), motivo: z.string() })).describe("Productos que conviene no reponer o mover con promoción."),
-  paraLosDemas: z.array(z.string()).describe("Avisos para Club y Gerente: qué empujar, qué no prometer."),
+  noPedir: lista(objeto({ producto: texto(), motivo: texto() }), "Productos que conviene no reponer o mover con promoción."),
+  paraLosDemas: lista(texto(), "Avisos para Club y Gerente: qué empujar, qué no prometer."),
 });
 
-const SalidaClub = z.object({
-  resumen: z.string(),
-  contactos: z.array(z.object({
-    clienteId: z.string(),
-    nombre: z.string(),
-    motivo: z.string(),
-    mensaje: z.string().describe("Mensaje de WhatsApp listo para enviar, cálido y corto, en español de Costa Rica."),
-    prioridad: Prioridad,
+const SalidaClub = objeto({
+  resumen: texto(),
+  contactos: lista(objeto({
+    clienteId: texto(),
+    nombre: texto(),
+    motivo: texto(),
+    mensaje: texto("Mensaje de WhatsApp listo para enviar, cálido y corto, en español de Costa Rica."),
+    prioridad: PRIORIDAD,
   })),
-  ideas: z.array(z.string()).describe("Ideas para el Club Patas que aumenten visitas o ticket."),
-  paraLosDemas: z.array(z.string()),
+  ideas: lista(texto(), "Ideas para el Club Patas que aumenten visitas o ticket."),
+  paraLosDemas: lista(texto()),
 });
 
-const SalidaGerente = z.object({
-  titular: z.string().describe("Una frase: lo más importante de hoy."),
-  metaSemana: z.object({ monto: z.number(), razon: z.string() }),
-  prioridades: z.array(z.object({
-    accion: z.string(),
-    porque: z.string(),
-    area: z.enum(["compras", "club", "tienda", "web"]),
-    impacto: Prioridad,
-  })).describe("Máximo cinco, en orden."),
-  conflictos: z.array(z.string()).describe("Choques entre agentes y cómo se resolvieron."),
-  revision: z.string().describe("Qué pasó con lo recomendado en días anteriores y qué se aprende."),
+const SalidaGerente = objeto({
+  titular: texto("Una frase: lo más importante de hoy."),
+  metaSemana: objeto({ monto: { type: "number" }, razon: texto() }),
+  prioridades: lista(objeto({
+    accion: texto(),
+    porque: texto(),
+    area: { type: "string", enum: ["compras", "club", "tienda", "web"] },
+    impacto: PRIORIDAD,
+  }), "Máximo cinco, en orden."),
+  conflictos: lista(texto(), "Choques entre agentes y cómo se resolvieron."),
+  revision: texto("Qué pasó con lo recomendado en días anteriores y qué se aprende."),
 });
 
 /* ---------- Claude ---------- */
@@ -252,18 +253,22 @@ Trabajás con los números que te pasamos; no inventés datos que no están. Si 
 Escribí en español de Costa Rica, con voseo, claro y directo. Todo lo que propongás lo aprueba Gerardo antes de hacerse.`;
 
 async function preguntar(cliente, { rol, datos, esquema, effort = "medium" }) {
-  const r = await cliente.beta.messages.parse({
+  if (!esquema) throw new Error("Falta el esquema de salida del agente");
+  const r = await cliente.beta.messages.create({
     model: MODELO,
     max_tokens: 16000,
     betas: ["server-side-fallback-2026-07-01"],
     fallbacks: "default",
-    output_config: { effort, format: zodOutputFormat(esquema) },
+    output_config: { effort, format: { type: "json_schema", schema: esquema } },
     system: CONTEXTO + "\n\n" + rol,
     messages: [{ role: "user", content: "Datos de hoy (JSON):\n" + JSON.stringify(datos) }],
   });
   if (r.stop_reason === "refusal") throw new Error("Claude no respondió (refusal)");
-  if (!r.parsed_output) throw new Error("Respuesta sin JSON válido (stop: " + r.stop_reason + ")");
-  return { salida: r.parsed_output, uso: { entrada: r.usage.input_tokens, salida: r.usage.output_tokens } };
+  const textoRespuesta = r.content.filter((b) => b.type === "text").map((b) => b.text).join("");
+  let salida;
+  try { salida = JSON.parse(textoRespuesta); }
+  catch (e) { throw new Error("Respuesta sin JSON válido (stop: " + r.stop_reason + ")"); }
+  return { salida, uso: { entrada: r.usage.input_tokens, salida: r.usage.output_tokens } };
 }
 
 const ROL_COMPRAS = `Sos el agente de COMPRAS E INVENTARIO.
@@ -299,11 +304,11 @@ async function correrAgentes({ col, apiKey, origen }) {
       fecha: p.fecha, titular: p.gerente?.titular, prioridades: p.gerente?.prioridades, decisiones: p.decisiones || {},
     }));
 
-    const compras = await preguntar(cliente, { rol: ROL_COMPRAS, datos: metricasCompras(d, hoy) });
+    const compras = await preguntar(cliente, { rol: ROL_COMPRAS, esquema: SalidaCompras, datos: metricasCompras(d, hoy) });
     await ref.set({ compras: compras.salida }, { merge: true });
 
     const club = await preguntar(cliente, {
-      rol: ROL_CLUB, datos: { club: metricasClub(d, hoy), avisosDeCompras: compras.salida.paraLosDemas },
+      rol: ROL_CLUB, esquema: SalidaClub, datos: { club: metricasClub(d, hoy), avisosDeCompras: compras.salida.paraLosDemas },
     });
     /* el celular se une aquí, en Firebase: nunca se le manda a Claude */
     const porId = new Map(d.clientes.map((c) => [c.id, c]));
@@ -313,7 +318,7 @@ async function correrAgentes({ col, apiKey, origen }) {
     await ref.set({ club: club.salida }, { merge: true });
 
     const gerente = await preguntar(cliente, {
-      rol: ROL_GERENTE, effort: "high",
+      rol: ROL_GERENTE, esquema: SalidaGerente, effort: "high",
       datos: { ventas: metricasVentas(d, hoy), compras: compras.salida, club: { ...club.salida, contactos: club.salida.contactos.map(({ celular, ...c }) => c) }, diasAnteriores: previos },
     });
 
