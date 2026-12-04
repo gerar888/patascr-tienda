@@ -901,11 +901,7 @@ class Limite extends React.Component {
 const URGENCIA = { alta: "★ urgente", media: "◐ pronto", baja: "○ puede esperar" };
 const IMPACTO = { alta: "★ impacto alto", media: "◐ impacto medio", baja: "○ impacto bajo" };
 const AREA = { compras: "Compras", club: "Club", tienda: "Tienda", web: "Web" };
-const waLink = (cel, texto) => {
-  let d = String(cel || "").replace(/\D/g, "");
-  if (d.length === 8) d = "506" + d;
-  return d ? `https://wa.me/${d}?text=${encodeURIComponent(texto)}` : null;
-};
+const celConPais = (cel) => { const d = String(cel || "").replace(/\D/g, ""); return d.length === 8 ? "506" + d : d; };
 
 function Decision({ valor, onMarcar }) {
   if (valor) return (
@@ -1044,7 +1040,7 @@ function Agentes({ informes, guardar, aviso }) {
           <p className="text-[13px] leading-relaxed">{inf.club.resumen}</p>
           <div className="mt-2 space-y-3">
             {inf.club.contactos.map((c) => {
-              const k = "c_" + c.clienteId, link = waLink(c.celular, c.mensaje);
+              const k = "c_" + c.clienteId, cel = celConPais(c.celular);
               return (
                 <div key={c.clienteId} className="pt-3 border-t border-[var(--line)]">
                   <div className="flex items-baseline justify-between gap-2">
@@ -1053,9 +1049,8 @@ function Agentes({ informes, guardar, aviso }) {
                   </div>
                   <p className="text-[12px] text-[var(--muted)] leading-relaxed">{c.motivo}</p>
                   <p className="text-[13px] leading-relaxed mt-1.5 p-2.5 rounded-[8px] border border-[var(--line)] bg-[var(--surface)]">{c.mensaje}</p>
-                  {!dec[k] && (link
-                    ? <a href={link} target="_blank" rel="noopener" onClick={() => marcar(k, "hecho")}
-                        className="f-head inline-flex w-full items-center justify-center min-h-[48px] mt-2 rounded-[8px] border bg-[var(--signal)] text-white border-[var(--signal)]">Abrir WhatsApp</a>
+                  {!dec[k] && (cel
+                    ? <Btn kind="signal" className="w-full mt-2" onClick={() => abrirWhatsApp(cel, c.mensaje, () => marcar(k, "hecho"))}>Abrir WhatsApp</Btn>
                     : <p className="text-[12px] text-[var(--muted)] mt-2">◐ sin celular en el Club</p>)}
                   <Decision valor={dec[k]} onMarcar={(v) => marcar(k, v)} />
                 </div>
