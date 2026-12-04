@@ -253,6 +253,7 @@ Trabajás con los números que te pasamos; no inventés datos que no están. Si 
 Escribí en español de Costa Rica, con voseo, claro y directo. Todo lo que propongás lo aprueba Gerardo antes de hacerse.`;
 
 async function preguntar(cliente, { rol, datos, esquema, effort = "medium" }) {
+  if (!esquema) throw new Error("Falta el esquema de salida del agente");
   const r = await cliente.beta.messages.create({
     model: MODELO,
     max_tokens: 16000,
@@ -303,11 +304,11 @@ async function correrAgentes({ col, apiKey, origen }) {
       fecha: p.fecha, titular: p.gerente?.titular, prioridades: p.gerente?.prioridades, decisiones: p.decisiones || {},
     }));
 
-    const compras = await preguntar(cliente, { rol: ROL_COMPRAS, datos: metricasCompras(d, hoy) });
+    const compras = await preguntar(cliente, { rol: ROL_COMPRAS, esquema: SalidaCompras, datos: metricasCompras(d, hoy) });
     await ref.set({ compras: compras.salida }, { merge: true });
 
     const club = await preguntar(cliente, {
-      rol: ROL_CLUB, datos: { club: metricasClub(d, hoy), avisosDeCompras: compras.salida.paraLosDemas },
+      rol: ROL_CLUB, esquema: SalidaClub, datos: { club: metricasClub(d, hoy), avisosDeCompras: compras.salida.paraLosDemas },
     });
     /* el celular se une aquí, en Firebase: nunca se le manda a Claude */
     const porId = new Map(d.clientes.map((c) => [c.id, c]));
@@ -317,7 +318,7 @@ async function correrAgentes({ col, apiKey, origen }) {
     await ref.set({ club: club.salida }, { merge: true });
 
     const gerente = await preguntar(cliente, {
-      rol: ROL_GERENTE, effort: "high",
+      rol: ROL_GERENTE, esquema: SalidaGerente, effort: "high",
       datos: { ventas: metricasVentas(d, hoy), compras: compras.salida, club: { ...club.salida, contactos: club.salida.contactos.map(({ celular, ...c }) => c) }, diasAnteriores: previos },
     });
 
