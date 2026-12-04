@@ -7,28 +7,17 @@ cuenta de Patas. Solo lee Firebase: la cuenta de servicio no tiene permiso de es
 
 Todo se hace con la cuenta de Google de Patas (patasybigotescr@gmail.com).
 
-## 1. Cuenta de servicio de solo lectura (Google Cloud, una vez)
+## 1. Cuenta de servicio de solo lectura (ya hecho)
 
-1. Entrá a https://console.cloud.google.com/iam-admin/serviceaccounts?project=patascr-tienda
-2. **Crear cuenta de servicio** → nombre `copia-sheets` → Crear y continuar.
-3. Rol: **Cloud Datastore Viewer** (`roles/datastore.viewer`). Ningún otro → Listo.
-4. Abrí la cuenta `copia-sheets` → pestaña **Claves** → Agregar clave → Crear clave nueva → **JSON**.
-   Se descarga un archivo `.json`. Ese archivo es la llave: no lo mandés por chat ni correo.
+- `copia-sheets@patascr-tienda.iam.gserviceaccount.com` con el rol **Cloud Datastore Viewer**.
+- La cuenta de Patas tiene **Service Account Token Creator** solo sobre esa cuenta.
+- Sin llaves: el script pide cada noche un permiso temporal de lectura a nombre de copia-sheets.
 
-## 2. El script (Apps Script, una vez)
+## 2. El script (Apps Script, una vez, con la cuenta de Patas)
 
-1. Entrá a https://script.google.com con la cuenta de Patas → **Nuevo proyecto**.
-   Nombre: `Patas CR – copia diaria`.
-2. Borrá lo que trae `Código.gs` y pegá todo el contenido de `Codigo.gs`.
-3. Engranaje (**Configuración del proyecto**):
-   - Marcá "Mostrar el archivo de manifiesto appsscript.json" y pegá ahí `appsscript.json`.
-   - Zona horaria: `(GMT-06:00) Costa Rica`.
-   - **Propiedades del script** → Agregar propiedad: nombre `LLAVE_FIRESTORE`, valor: todo el
-     texto del archivo `.json` del paso 1.
-4. En el editor elegí la función **instalar** → Ejecutar → aceptá los permisos.
-   Crea la carpeta, la hoja, la protege y programa el activador de las 23:00.
-5. Elegí la función **copiaDiaria** → Ejecutar. Es la primera copia, con todo el historial.
-6. Borrá el archivo `.json` de Descargas.
+1. https://script.google.com → **Nuevo proyecto** → `Patas CR – copia diaria`.
+2. Pegar `Codigo.gs` y, con el manifiesto visible en Configuración, `appsscript.json`.
+3. Ejecutar **instalar** y aceptar los permisos. Después ejecutar **copiaDiaria**.
 
 ## 3. Compartir con Claude
 
