@@ -310,7 +310,9 @@ const PAGOS = ["Efectivo", "SINPE", "Tarjeta", "Otro"];
 const CFG_DEF = { id: "general", meta: 140000, costoPct: 80, excluirDomingos: true, margenGranel: 20, margenSaco: 15, fondoCaja: 20000, saldoBanco: 0, diasTarjeta: 1, inventarioIni: 0, semanasColchon: 4, colchonPctMin: 10, socios: 2, retiroMensual: 0, costoSinIVA: true, tarifaIVA: 13, gananciaDef: 20, regimen: "simplificado", impuestoCompras: 0, margenNoIdent: 18, pctTope: 70, margenCierre: 22,
   /* inventario: base del último conteo físico, su fecha, y el objetivo en días de costo */
   inventarioBase: 0, inventarioFecha: null, invObjetivoDias: 30, ultimoConteo: null,
-  reintegroMensual: 50000, noSubirPrecios: false };
+  reintegroMensual: 50000, noSubirPrecios: false,
+  /* gracias por WhatsApp después de la venta */
+  graciasActivo: true, graciasMin: 5000, graciasDias: 7 };
 
 /* ---------- convención única de IVA ----------
    Los costos se guardan SIN IVA (así vienen en el XML y así se acreditan).
@@ -484,6 +486,195 @@ function mensajeRecompra(c, cfg) {
     : `Hola ${nombre}, le escribimos de Patas CR. Ya van ${c.desde} días desde ${prod}${de}, así que ya se le debe estar acabando. ¿Se lo apartamos o se lo llevamos en la ruta?`;
   if (c.puntos != null && c.puntos > 0) t += ` Por cierto, ya lleva ${c.puntos.toLocaleString("es-CR")} puntos en el Club Patas.`;
   return t;
+}
+
+/* =====================================================================
+   GRACIAS POR WHATSAPP · Club Patas
+   Palabras clave por categoría. Para agregar un producto nuevo se toca
+   solo esta lista, sin tildes y en minúscula.
+   ===================================================================== */
+const CATEGORIAS_PROD = {
+  alimento_gato:     ["gato", "cat chow", "maxi cat", "maxicat", "king cat", "amity gatito", "amity esterilizado", "pure vita", "purevita"],
+  alimento_gatito:   ["gatito", "kitten"],
+  alimento_perro:    ["nutri", "ns", "nutrisource", "balance", "eureka", "dog chow", "maxi dog", "super perro", "amity adulto", "amity base", "amity mini", "propet", "pro plan", "proplan", "vitos", "big dog", "pet master", "first choice", "ownat"],
+  alimento_cachorro: ["cachorro", "puppy", "junior"],
+  alimento_senior_cp:["senior", "control de peso", "reduce calorie", "light"],
+  arena:             ["arena"],
+  latas:             ["lata", "pouch", "creamy"],
+  snacks:            ["snack", "treat", "galleta", "chuleta", "hueso", "huesito", "dental", "chupis", "helado", "mantequilla"],
+  shampoo:           ["shampoo", "shampo", "jabon", "acondicionador"],
+  juguete:           ["juguete", "pelota", "peluche", "rascador"],
+  accesorios:        ["collar", "pechera", "correa", "plato", "cama", "bandana", "ropa"],
+  antipulgas:        ["credelio", "bravecto", "nexgard", "vic doc", "pulgas", "drontal"],
+};
+/* qué recomendar según lo que lleva, en orden. "compro" son las categorías que,
+   si ya las compró alguna vez, descartan la recomendación. */
+const RECOMENDAR = {
+  gato:       ["arena", "latas", "juguete"],
+  gatito:     ["arena", "juguete"],
+  perro:      ["snacks", "shampoo", "juguete"],
+  cachorro:   ["snacks_dental", "juguete"],
+  senior:     ["snacks_light", "latas"],
+  antipulgas: ["antipulgas"],
+};
+const RECO = {
+  arena:         { compro: ["arena"],    txt: () => "¿Sabías que la arena la vendemos por kilo desde ₡1.000? Llevala con tu próxima compra." },
+  latas:         { compro: ["latas"],    txt: (m) => `Para darle un gustito a ${m}, tenemos latas y Creamy Cat.` },
+  snacks:        { compro: ["snacks"],   txt: (m) => `La próxima vez probá nuestros snacks: a ${m} le van a encantar.` },
+  snacks_dental: { compro: ["snacks"],   txt: (m) => `Los snacks dentales ayudan a ${m} a mantener los dientes limpios mientras crece.` },
+  snacks_light:  { compro: ["snacks"],   txt: (m) => `Tenemos snacks livianos para premiar a ${m} sin salirse de la dieta.` },
+  shampoo:       { compro: ["shampoo"],  txt: () => "También tenemos shampoo para dejarlo limpio y oliendo rico." },
+  juguete:       { compro: ["juguete", "accesorios"], txt: (m) => `Pasá a ver los juguetes y accesorios que tenemos para ${m}.` },
+  antipulgas:    { compro: [],           txt: (m, f) => `Te recordamos que el antipulgas se da cada mes: el próximo le toca alrededor del ${f}.` },
+};
+const NOMBRE_RECO = { arena:"arena", latas:"latas", snacks:"snacks", snacks_dental:"snacks dentales", snacks_light:"snacks livianos", shampoo:"shampoo", juguete:"juguetes", antipulgas:"antipulgas" };
+
+const normTxt = (s) => String(s || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/\s+/g, " ").trim();
+function categoriasDe(texto) {
+  const t = normTxt(texto), out = new Set();
+  const hay = (w) => w.length <= 3 ? new RegExp("\\b" + w + "\\b").test(t) : t.includes(w);
+  for (const k in CATEGORIAS_PROD) if (CATEGORIAS_PROD[k].some(hay)) out.add(k);
+  return out;
+}
+const lineasDe = (v) => (v.items && v.items.length ? v.items.map((i) => i.nombre) : partes(v.producto));
+const esAlimento = (c) => c.has("alimento_gato") || c.has("alimento_gatito") || c.has("alimento_perro");
+const ventaConAlimento = (v) => lineasDe(v).some((l) => esAlimento(categoriasDe(l)));
+const categoriasVenta = (v) => { const s = new Set(); lineasDe(v).forEach((l) => categoriasDe(l).forEach((c) => s.add(c))); return s; };
+
+/* fila de la tabla de recomendaciones. Si lleva comida de perro y de gato, manda gato. */
+function filaRecomendacion(v) {
+  const ls = lineasDe(v).map(categoriasDe).filter(esAlimento);
+  const gato = ls.filter((c) => c.has("alimento_gato") || c.has("alimento_gatito"));
+  if (gato.length) return gato.some((c) => c.has("alimento_gatito")) ? "gatito" : "gato";
+  if (ls.length) {
+    if (ls.some((c) => c.has("alimento_cachorro"))) return "cachorro";
+    if (ls.some((c) => c.has("alimento_senior_cp"))) return "senior";
+    return "perro";
+  }
+  return categoriasVenta(v).has("antipulgas") ? "antipulgas" : null;
+}
+
+const milesCR = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+const ddmm = (iso) => { const [, m, d] = iso.split("-"); return `${d}/${m}`; };
+const sumarDias = (iso, n) => { const [y, m, d] = iso.split("-").map(Number); const x = new Date(y, m - 1, d + n); return x.toLocaleDateString("en-CA"); };
+/* "Max y Luna", "Max, Luna": varias mascotas y no se sabe cuál come qué */
+const mascotaDe = (s) => {
+  const t = String(s || "").trim();
+  if (!t) return "tu peludo";
+  return /,| y | e |\/|&/i.test(t) ? "tus peludos" : t;
+};
+/* 8 dígitos → 506 + número · 11 que empiezan en 506 → igual · lo demás no sirve */
+function numeroWA(tel) {
+  const t = String(tel || "").replace(/[\s\-()+.]/g, "");
+  if (/^\d{8}$/.test(t)) return "506" + t;
+  if (/^506\d{8}$/.test(t)) return t;
+  return null;
+}
+
+/* ventas de este socio: ligadas por id o por el nombre (también el alias o el vínculo) */
+function ventasDeSocio(socio, ventas, cfg) {
+  const k = aliasDe(socio.nombre, cfg);
+  const vinc = (cfg && cfg.vinculos) || {};
+  return ventas.filter((v) => v.clienteId === socio.id ||
+    (!v.clienteId && v.cliente && (aliasDe(v.cliente, cfg) === k || vinc[aliasDe(v.cliente, cfg)] === socio.id)));
+}
+
+/* cadencia de compra de alimento: una compra por día, huecos de menos de 4 días
+   no cuentan (es la misma compra partida), mediana de los que quedan */
+function cadenciaAlimento(vs) {
+  const f = [...new Set(vs.filter(ventaConAlimento).map((v) => v.fecha))].sort();
+  if (f.length < 2) return null;
+  const h = [];
+  for (let i = 1; i < f.length; i++) { const d = diasEntre(f[i], f[i - 1]); if (d >= 4) h.push(d); }
+  if (!h.length) return null;
+  h.sort((a, b) => a - b);
+  const m = Math.floor(h.length / 2);
+  return Math.round(h.length % 2 ? h[m] : (h[m - 1] + h[m]) / 2);
+}
+
+/* Decide si se muestra la tarjeta y arma el mensaje. Devuelve null si no toca.
+   venta: la que se acaba de guardar · socio: el cliente del Club tal como estaba
+   antes de esta venta · puntosVenta: los de esta venta. */
+function armarGracias(venta, socio, ventas, cfg, puntosVenta) {
+  if (!venta || !socio) return null;
+  if (cfg.graciasActivo === false) return null;
+  if (socio.optOut) return null;
+  const tel = socio.celular || (cfg.telefonos && cfg.telefonos[aliasDe(socio.nombre, cfg)]) || "";
+  if (!String(tel).replace(/\D/g, "")) return null;
+  const minimo = cfg.graciasMin != null ? num(cfg.graciasMin) : 5000;
+  if (num(venta.monto) < minimo) return null;
+  const cada = cfg.graciasDias != null ? num(cfg.graciasDias) : 7;
+  const hace = socio.ultimoAgradecimiento ? diasEntre(venta.fecha, String(socio.ultimoAgradecimiento).slice(0, 10)) : null;
+  if (hace != null && hace < cada) return null;
+
+  const todas = ventasDeSocio(socio, ventas, cfg).filter((v) => v.id !== venta.id).concat([venta]);
+  const mascota = mascotaDe(socio.mascota);
+  const total = num(socio.puntos) + num(puntosVenta);
+  const lineas = [`¡Gracias por tu compra, ${primerNombre(socio.nombre)}! 🐾`];
+  if (puntosVenta > 0) lineas.push(`Hoy sumaste ${milesCR(puntosVenta)} puntos y ya llevás ${milesCR(total)}.`);
+  else lineas.push(`Ya llevás ${milesCR(total)} puntos.`);
+  lineas.push(total >= 5000 ? "🎉 ¡Ya podés canjear ₡5.000 en tu próxima compra!" : `Te faltan ${milesCR(5000 - total)} puntos para canjear ₡5.000.`);
+
+  let proxima = null;
+  if (ventaConAlimento(venta)) {
+    const cad = cadenciaAlimento(todas);
+    if (cad) {
+      proxima = sumarDias(venta.fecha, cad);
+      lineas.push(`Calculamos que el alimento de ${mascota} te alcanza hasta el ${ddmm(proxima)}. Si querés, te lo apartamos o te lo llevamos (envío gratis en la ruta de martes y viernes).`);
+    }
+  }
+
+  let reco = null;
+  const fila = filaRecomendacion(venta);
+  if (fila) {
+    const comprado = new Set();
+    todas.forEach((v) => categoriasVenta(v).forEach((c) => comprado.add(c)));
+    const enviadas = socio.recomendacionesEnviadas || [];
+    reco = RECOMENDAR[fila].find((r) =>
+      !RECO[r].compro.some((c) => comprado.has(c)) &&
+      !enviadas.some((e) => e.categoria === r && diasEntre(venta.fecha, String(e.fecha).slice(0, 10)) < 30)) || null;
+    if (reco) lineas.push(RECO[reco].txt(mascota, ddmm(sumarDias(venta.fecha, 30))));
+  }
+
+  const motivo = `Compra ≥ ${C(minimo)} · ` + (hace == null ? "primer mensaje" : `último mensaje hace ${hace} días`);
+  return { texto: lineas.join("\n"), numero: numeroWA(tel), reco, proxima, motivo, socioId: socio.id };
+}
+
+/* Tarjeta que aparece arriba del registro después de cobrar. Un toque abre
+   WhatsApp con el mensaje y deja anotado el envío en el cliente. */
+function GraciasCard({ g, clientes, guardar, onCerrar }) {
+  const [txt, setTxt] = useState(g.texto);
+  const enviar = () => {
+    const s = (clientes || []).find((c) => c.id === g.socioId) || {};
+    const hoy = hoyISO();
+    const registro = { fecha: hoy, ventaId: g.ventaId, recomendacion: g.reco || null, proxima: g.proxima || null };
+    if (txt !== g.texto) registro.texto = txt;
+    const cambios = { id: g.socioId, ultimoAgradecimiento: hoy, agradecimientos: [...(s.agradecimientos || []), registro] };
+    if (g.reco) cambios.recomendacionesEnviadas = [...(s.recomendacionesEnviadas || []), { categoria: g.reco, fecha: hoy }];
+    if (g.proxima) cambios.proximaCompraEstimada = g.proxima;
+    guardar("clientes", cambios);
+    onCerrar();
+  };
+  return (
+    <Card nivel="principal" className="p-3 mb-3">
+      <div className="f-head text-[11px] mb-0.5">★ Enviar gracias por WhatsApp</div>
+      <div className="text-[11px] text-[var(--muted)] f-mono mb-2">{g.motivo}{g.reco ? " · recomienda " + NOMBRE_RECO[g.reco] : ""}</div>
+      <textarea value={txt} onChange={(e) => setTxt(e.target.value)} rows={6}
+        className="w-full px-3 py-2 rounded-[8px] border border-[var(--line-strong)] bg-white text-[13px] leading-relaxed" />
+      {g.numero ? (
+        <a href={"https://wa.me/" + g.numero + "?text=" + encodeURIComponent(txt)} target="_blank" rel="noreferrer" onClick={enviar}
+          className="f-head mt-2 w-full inline-flex items-center justify-center text-[11px] min-h-[56px] rounded-[8px] border bg-[var(--signal)] text-white border-[var(--signal)] active:bg-[var(--signal-2)]">
+          Enviar por WhatsApp · <span className="f-mono ml-1">{g.numero.slice(-8)}</span>
+        </a>
+      ) : (
+        <div className="mt-2 text-[12px]">● Número no válido. Revisá el celular de esta persona en PassKit.</div>
+      )}
+      <div className="flex gap-2 mt-2">
+        <Btn kind="ghost" className="flex-1" onClick={onCerrar}>Ahora no</Btn>
+        <Btn kind="ghost" className="flex-1" onClick={() => { guardar("clientes", { id: g.socioId, optOut: true }); onCerrar(); }}>No escribirle más</Btn>
+      </div>
+    </Card>
+  );
 }
 
 /* ya se le escribió después de su última compra: sale de la lista de hoy */
@@ -1171,6 +1362,7 @@ function VentaForm({ clientes, ventas, gastos, precios, enlaces, cierres, cfg, g
   const [monto, setMonto] = useState("");
   const [cliente, setCliente] = useState("");
   const [clienteId, setClienteId] = useState(null);
+  const [gracias, setGracias] = useState(null);
   const [sincronizando, setSincronizando] = useState(false);
   const [pago, setPago] = useState("Efectivo");
   const [importar, setImportar] = useState(false);
@@ -1307,6 +1499,8 @@ function VentaForm({ clientes, ventas, gastos, precios, enlaces, cierres, cfg, g
     }
 
     await guardar("ventas", doc);
+    const gr = miembro ? armarGracias(doc, miembro, ventas, cfg, puntosVenta) : null;
+    setGracias(gr ? { ...gr, ventaId: doc.id } : null);
     setProd(""); setMonto(""); setCliente(""); setClienteId(null); setItems([]); setAjustando(false);
     aviso("Cobrado · " + C(m) + (miembro && puntosVenta > 0 ? " · +" + puntosVenta + " pts" : ""));
     if (!porLinea && montoRef.current) montoRef.current.focus();
@@ -1314,6 +1508,7 @@ function VentaForm({ clientes, ventas, gastos, precios, enlaces, cierres, cfg, g
 
   return (
     <div className="pb-[calc(var(--nav-h)+84px)] lg:pb-0">
+      {gracias && <GraciasCard key={gracias.ventaId} g={gracias} clientes={clientes} guardar={guardar} onCerrar={() => setGracias(null)} />}
 
       {/* ---------- contexto: la fecha va colapsada, casi siempre es hoy ---------- */}
       <div className="flex items-center justify-between gap-3 mb-2.5 px-0.5">
@@ -5206,6 +5401,35 @@ function Reportes({ ventas, gastos, precios, fijos, enlaces, cierres, movs, cfg,
      de un viaje— corre el promedio y manda al cliente a la lista equivocada. */
   const clientes = useMemo(()=>radarClientes(ventas, club, cfg).filter((c)=>c.fuente === "historial"), [ventas, club, cfg]);
 
+  /* medición de los mensajes de gracias del mes */
+  const graciasMes = useMemo(()=>{
+    const r = { envios: 0, clientes: 0, conFecha: 0, volvieron: 0, recos: [] };
+    const recos = {}, escritos = new Set(), conFecha = new Set(), volvieron = new Set();
+    (club || []).forEach((s)=>{
+      const env = (s.agradecimientos || []).filter((a)=>mesDe(a.fecha) === mes);
+      if (!env.length) return;
+      const vs = ventasDeSocio(s, ventas, cfg);
+      env.forEach((a)=>{
+        r.envios++; escritos.add(s.id);
+        if (a.proxima) {
+          conFecha.add(s.id);
+          const limite = sumarDias(a.proxima, 7);
+          if (vs.some((v)=>v.fecha > a.fecha && v.fecha <= limite)) volvieron.add(s.id);
+        }
+        if (a.recomendacion) {
+          const k = a.recomendacion, busca = RECO[k] && RECO[k].compro.length ? RECO[k].compro : ["antipulgas"];
+          if (!recos[k]) recos[k] = { cat: k, env: 0, conv: 0 };
+          recos[k].env++;
+          const hasta = sumarDias(a.fecha, 45);
+          if (vs.some((v)=>v.fecha > a.fecha && v.fecha <= hasta && busca.some((c)=>categoriasVenta(v).has(c)))) recos[k].conv++;
+        }
+      });
+    });
+    r.clientes = escritos.size; r.conFecha = conFecha.size; r.volvieron = volvieron.size;
+    r.recos = Object.values(recos).sort((a,b)=>b.env-a.env);
+    return r;
+  }, [club, ventas, cfg, mes]);
+
   const porVolver = useMemo(()=>
     clientes.filter((c)=>c.desde > c.cadencia * 1.25).sort((a,b)=>b.atraso-a.atraso),
   [clientes]);
@@ -5513,6 +5737,24 @@ function Reportes({ ventas, gastos, precios, fijos, enlaces, cierres, movs, cfg,
         </Card>
       )}
 
+      {graciasMes.envios > 0 && (
+        <Card className="p-4">
+          <div className="text-[11px] uppercase tracking-[0.15em] text-[var(--muted)] mb-2">Club Patas · gracias por WhatsApp</div>
+          <Linea label="Mensajes enviados" val={String(graciasMes.envios)} />
+          <Linea label="Clientes a los que se les escribió" val={String(graciasMes.clientes)} />
+          <Linea label="Volvieron a tiempo (fecha estimada + 7 días)" val={graciasMes.conFecha ? `${graciasMes.volvieron} de ${graciasMes.conFecha}` : "—"} />
+          {graciasMes.recos.length > 0 && (
+            <div className="mt-3 border-t border-[var(--line)] pt-2">
+              <div className="f-head text-[10px] text-[var(--muted)] mb-1">Recomendaciones · compraron en 45 días</div>
+              {graciasMes.recos.map((r) => (
+                <Linea key={r.cat} label={NOMBRE_RECO[r.cat] || r.cat} val={`${r.conv} de ${r.env}`} />
+              ))}
+            </div>
+          )}
+          <p className="text-[11px] text-[var(--muted)] mt-2 leading-relaxed">Los envíos recientes todavía no tienen tiempo de convertirse: el dato se completa con las semanas.</p>
+        </Card>
+      )}
+
       {(porVolver.length>0 || porTocar.length>0) && (
         <Card className="p-4">
           <div className="text-[11px] uppercase tracking-[0.15em] text-[var(--muted)] mb-1">Clientes</div>
@@ -5774,6 +6016,26 @@ function AjustesModal({ cfg, guardar, onClose }) {
           <Lbl>Consumo de referencia, kg por día</Lbl>
           <Inp inputMode="decimal" value={f.kgDiaRef != null ? String(f.kgDiaRef) : "0.3"} onChange={(e)=>setF({...f, kgDiaRef: e.target.value})} />
           <p className="text-[11px] text-[var(--muted)] mt-1">Para el que compró una sola vez: con los kilos que llevó se calcula cuándo se le acaba. Un perro mediano come unos 0,3 kg al día.</p>
+        </div>
+
+        <div className="mb-3 border-t border-[var(--line)] pt-3">
+          <Lbl>Club Patas · gracias por WhatsApp</Lbl>
+          <button onClick={()=>setF({...f, graciasActivo: f.graciasActivo === false})} aria-pressed={f.graciasActivo !== false}
+            className="w-full text-left px-3 py-2.5 rounded-[8px] border border-[var(--line-strong)] bg-white min-h-[48px] mb-2 text-[13px]">
+            <span className="mr-1.5">{f.graciasActivo !== false ? "●" : "○"}</span>
+            {f.graciasActivo !== false ? "Encendido: después de cobrar ofrece mandar las gracias" : "Apagado: nunca aparece la tarjeta"}
+          </button>
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <span className="text-[11px] text-[var(--muted)]">Compra mínima ₡</span>
+              <Inp inputMode="numeric" className="f-mono" value={f.graciasMin != null ? String(f.graciasMin) : "5000"} onChange={(e)=>setF({...f, graciasMin: num(e.target.value)})} />
+            </div>
+            <div>
+              <span className="text-[11px] text-[var(--muted)]">Días entre mensajes</span>
+              <Inp inputMode="numeric" className="f-mono" value={f.graciasDias != null ? String(f.graciasDias) : "7"} onChange={(e)=>setF({...f, graciasDias: num(e.target.value)})} />
+            </div>
+          </div>
+          <p className="text-[11px] text-[var(--muted)] mt-1">Las palabras para reconocer cada tipo de producto están al inicio del código, en CATEGORIAS_PROD.</p>
         </div>
 
         <button onClick={()=>setF({...f, noSubirPrecios: !f.noSubirPrecios})} aria-pressed={!!f.noSubirPrecios}
