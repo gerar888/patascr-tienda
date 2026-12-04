@@ -1,14 +1,15 @@
 /**
  * Patas CR · copia diaria de Firestore a Google Sheets
  * ----------------------------------------------------
- * Copia de SOLO LECTURA: lee Firestore con una cuenta de servicio que solo tiene
- * el rol "Cloud Datastore Viewer" y escribe en la hoja "Patas CR – Datos (no editar)".
- * Nada de lo que pase en la hoja vuelve a Firebase.
+ * Copia de SOLO LECTURA: lee Firestore a nombre de la cuenta de servicio
+ * copia-sheets, que solo tiene el rol "Cloud Datastore Viewer", y escribe en la
+ * hoja "Patas CR – Datos (no editar)". Nada de lo que pase en la hoja vuelve a Firebase.
+ * No usa llaves: la cuenta de Patas tiene el rol "Service Account Token Creator"
+ * solo sobre copia-sheets.
  *
- * Instalación (una vez):
- *   1. Propiedades del script → LLAVE_FIRESTORE = el JSON completo de la llave.
- *   2. Ejecutar  instalar()   → crea la carpeta, la hoja y el activador de las 23:00.
- *   3. Ejecutar  copiaDiaria() una vez a mano para la primera copia.
+ * Instalación (una vez, con la cuenta de Patas):
+ *   1. Ejecutar  instalar()    → crea la carpeta, la hoja y el activador de las 23:00.
+ *   2. Ejecutar  copiaDiaria() una vez a mano para la primera copia.
  */
 
 /* ===================== configuración ===================== */
@@ -19,6 +20,7 @@ const ZONA       = "America/Costa_Rica";
 const CARPETA    = "Patas CR – Datos";
 const ARCHIVO    = "Patas CR – Datos (no editar)";
 const ASUNTO_ERR = "Error copia diaria Patas";
+const CUENTA_LECTURA = "copia-sheets@patascr-tienda.iam.gserviceaccount.com";
 
 /* ===================== columnas por pestaña =====================
    Cada pestaña lleva el id del documento en la primera columna.
@@ -45,7 +47,6 @@ const POR_ID = ["ventas", "salidas", "movimientos_banco", "movimientos_puntos"];
 /* ===================== instalación ===================== */
 function instalar() {
   const props = PropertiesService.getScriptProperties();
-  if (!props.getProperty("LLAVE_FIRESTORE")) throw new Error("Falta la propiedad LLAVE_FIRESTORE.");
   let id = props.getProperty("HOJA_ID");
   if (!id) {
     const it = DriveApp.getFoldersByName(CARPETA);
@@ -236,19 +237,18 @@ function proteger_(ss) {
 }
 
 /* ===================== Firestore (solo lectura) ===================== */
+/* Sin llave: la cuenta de Patas pide un permiso temporal (1 hora) a nombre de la
+   cuenta de servicio copia-sheets, que solo tiene "Cloud Datastore Viewer". Las
+   lecturas de Firestore van con ese permiso, así que no pueden escribir nada.
+   No existe ninguna llave guardada que se pueda filtrar. */
 function token_() {
-  const k = JSON.parse(PropertiesService.getScriptProperties().getProperty("LLAVE_FIRESTORE"));
-  const ahora = Math.floor(Date.now() / 1000);
-  const b64 = (o) => Utilities.base64EncodeWebSafe(typeof o === "string" ? o : JSON.stringify(o)).replace(/=+$/, "");
-  const entrada = b64({ alg: "RS256", typ: "JWT" }) + "." + b64({
-    iss: k.client_email, scope: "https://www.googleapis.com/auth/datastore",
-    aud: "https://oauth2.googleapis.com/token", iat: ahora, exp: ahora + 3600 });
-  const firma = Utilities.base64EncodeWebSafe(Utilities.computeRsaSha256Signature(entrada, k.private_key)).replace(/=+$/, "");
-  const r = UrlFetchApp.fetch("https://oauth2.googleapis.com/token", {
-    method: "post", muteHttpExceptions: true,
-    payload: { grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion: entrada + "." + firma } });
-  if (r.getResponseCode() !== 200) throw new Error("La llave no sirvió (" + r.getResponseCode() + "): " + r.getContentText().slice(0, 300));
-  return JSON.parse(r.getContentText()).access_token;
+  const url = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/" + CUENTA_LECTURA + ":generateAccessToken";
+  const r = UrlFetchApp.fetch(url, {
+    method: "post", contentType: "application/json", muteHttpExceptions: true,
+    headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken(), "x-goog-user-project": PROYECTO },
+    payload: JSON.stringify({ scope: ["https://www.googleapis.com/auth/datastore"], lifetime: "3600s" }) });
+  if (r.getResponseCode() !== 200) throw new Error("No se pudo obtener el permiso de lectura (" + r.getResponseCode() + "): " + r.getContentText().slice(0, 300));
+  return JSON.parse(r.getContentText()).accessToken;
 }
 function listar_(token, col) {
   const base = "https://firestore.googleapis.com/v1/projects/" + PROYECTO + "/databases/" + BASE_DATOS +
