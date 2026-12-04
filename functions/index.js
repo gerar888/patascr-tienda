@@ -14,7 +14,7 @@ const { initializeApp } = require("firebase-admin/app");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
-const { onDocumentCreated } = require("firebase-functions/v2/firestore");
+const { onDocumentCreated, onDocumentDeleted } = require("firebase-functions/v2/firestore");
 const { defineSecret } = require("firebase-functions/params");
 const logger = require("firebase-functions/logger");
 
@@ -38,22 +38,42 @@ const col = (c) => db.collection("tiendas").doc(TIENDA).collection(c);
 /* ---------- PassKit ---------- */
 const b64url = (x) => Buffer.from(x).toString("base64").replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
 
-function jwt() {
+/* Las credenciales REST son un par key + secret. Si quedaron guardadas al revés,
+   PassKit responde "could not find a user record": en ese caso se prueba el otro orden. */
+let invertidas = false;
+function credenciales() {
+  const k = PASSKIT_KEY.value().trim(), s = PASSKIT_SECRET.value().trim();
+  return invertidas ? [s, k] : [k, s];
+}
+
+function jwt(metodo, url, cuerpoTexto) {
+  const [uid, secreto] = credenciales();
   const ahora = Math.floor(Date.now() / 1000);
   const h = b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
-  const c = b64url(JSON.stringify({ uid: PASSKIT_KEY.value(), iat: ahora, exp: ahora + 600, web: true }));
-  const firma = crypto.createHmac("sha256", PASSKIT_SECRET.value()).update(h + "." + c).digest("base64")
+  /* PassKit firma también la petición: url, método y, si hay cuerpo, su SHA-256 en hex */
+  const claims = { uid, iat: ahora, exp: ahora + 600, url, method: metodo };
+  if (cuerpoTexto) claims.signature = crypto.createHash("sha256").update(cuerpoTexto).digest("hex");
+  const c = b64url(JSON.stringify(claims));
+  const firma = crypto.createHmac("sha256", secreto).update(h + "." + c).digest("base64")
     .replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
   return `${h}.${c}.${firma}`;
 }
 
-async function pk(metodo, ruta, cuerpo) {
-  const r = await fetch(PASSKIT_API + ruta, {
+async function pk(metodo, ruta, cuerpo, reintento) {
+  const url = PASSKIT_API + ruta;
+  const cuerpoTexto = cuerpo ? JSON.stringify(cuerpo) : "";
+  const r = await fetch(url, {
     method: metodo,
-    headers: { Authorization: jwt(), "Content-Type": "application/json" },
-    body: cuerpo ? JSON.stringify(cuerpo) : undefined,
+    headers: { Authorization: jwt(metodo, url, cuerpoTexto), "Content-Type": "application/json" },
+    body: cuerpoTexto || undefined,
   });
   const texto = await r.text();
+  if (r.status === 401 && /user record/i.test(texto) && !reintento) {
+    const [uid, secreto] = credenciales();
+    logger.warn(`PassKit no reconoce el key (largo ${uid.length}; el secret mide ${secreto.length}). Pruebo invertidos.`);
+    invertidas = !invertidas;
+    return pk(metodo, ruta, cuerpo, true);
+  }
   if (!r.ok) throw new Error(`PassKit ${metodo} ${ruta} → ${r.status}: ${texto.slice(0, 300)}`);
   return texto;
 }
@@ -152,6 +172,48 @@ exports.asignarPuntos = onDocumentCreated(
     } catch (e) {
       logger.error("No se pudieron asignar puntos", v.id, e);
       await snap.ref.update({ puntos, puntosEstado: "error", puntosError: String(e.message || e).slice(0, 300) });
+    }
+  }
+);
+
+/* ---------- agentes (ver agentes.js) ---------- */
+const { correrAgentes } = require("./agentes");
+const ANTHROPIC_API_KEY = defineSecret("ANTHROPIC_API_KEY");
+const OPC_AGENTES = { region: REGION, secrets: [ANTHROPIC_API_KEY], timeoutSeconds: 540, memory: "512MiB" };
+
+/* todas las mañanas a las 6, antes de abrir */
+exports.agentesDiario = onSchedule(
+  { ...OPC_AGENTES, schedule: "0 6 * * *", timeZone: "America/Costa_Rica" },
+  async () => { await correrAgentes({ col, apiKey: ANTHROPIC_API_KEY.value().trim(), origen: "diario" }); }
+);
+
+/* botón "Pedir informe ahora" en la pantalla Agentes */
+exports.agentesAhora = onCall(OPC_AGENTES, async (req) => {
+  if (!req.auth) throw new HttpsError("unauthenticated", "Hay que entrar a la app primero.");
+  try {
+    return await correrAgentes({ col, apiKey: ANTHROPIC_API_KEY.value().trim(), origen: req.auth.token.email || "app" });
+  } catch (e) {
+    throw new HttpsError("internal", String(e.message || e));
+  }
+});
+
+/* Si se borra una venta que ya había sumado puntos, se le rebajan en PassKit. */
+exports.quitarPuntos = onDocumentDeleted(
+  { region: REGION, secrets: SECRETOS, database: BASE_DATOS, document: `tiendas/${TIENDA}/ventas/{ventaId}` },
+  async (evento) => {
+    const snap = evento.data;
+    if (!snap) return;
+    const v = snap.data();
+    const puntos = Number(v.puntos) || 0;
+    if (!v.clienteId || v.puntosEstado !== "ok" || puntos <= 0) return;
+    try {
+      await pk("PUT", "/members/member/points/burn", { id: v.clienteId, programId: PROGRAMA, points: puntos });
+      await col("clientes").doc(v.clienteId).set(
+        { puntos: FieldValue.increment(-puntos), actualizado: Date.now() }, { merge: true }
+      );
+      logger.info(`Venta ${v.id} borrada: se rebajaron ${puntos} pts a ${v.clienteId}`);
+    } catch (e) {
+      logger.error("No se pudieron rebajar los puntos de la venta borrada", v.id, e);
     }
   }
 );

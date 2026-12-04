@@ -2,9 +2,13 @@
   "name": "patascr-functions",
   "private": true,
   "main": "index.js",
-  "engines": { "node": "22" },
+  "engines": {
+    "node": "22"
+  },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.17.0",
     "firebase-admin": "^12.6.0",
-    "firebase-functions": "^6.1.0"
+    "firebase-functions": "^6.1.0",
+    "zod": "^4.6.7"
   }
 }
