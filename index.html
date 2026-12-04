@@ -388,6 +388,29 @@ const waLink = (tel, texto) => {
   return `https://wa.me/${num}?text=${encodeURIComponent(texto)}`;
 };
 
+/* Abre WhatsApp directo en el chat de esa persona con el mensaje escrito.
+   Usa el enlace propio de la app (whatsapp://send), que va directo al chat en
+   celular y en la Mac. Si en 1,5 s la página sigue al frente (no hay app), abre
+   la versión web. Lo que haya que guardar se hace después, para que cerrar la
+   tarjeta no corte el enlace a medio abrir. */
+function abrirWhatsApp(numero, texto, despues) {
+  const n = String(numero || "").replace(/\D/g, "");
+  const t = encodeURIComponent(texto || "");
+  const app = `whatsapp://send?phone=${n}&text=${t}`;
+  const web = `https://api.whatsapp.com/send?phone=${n}&text=${t}`;
+  let salio = false;
+  const vis = () => { if (document.hidden) salio = true; };
+  document.addEventListener("visibilitychange", vis);
+  window.addEventListener("blur", vis);
+  window.location.href = app;
+  setTimeout(() => {
+    document.removeEventListener("visibilitychange", vis);
+    window.removeEventListener("blur", vis);
+    if (!salio && !document.hidden && document.hasFocus()) window.open(web, "_blank");
+  }, 1500);
+  if (despues) setTimeout(despues, 600);
+}
+
 /* ---------- radar de recompra ----------
    Cada cliente se mide contra su propio ritmo, sacado de sus compras reales.
    Con dos o más compras: mediana de los días entre compras (una compra atípica
@@ -662,10 +685,10 @@ function GraciasCard({ g, clientes, guardar, onCerrar }) {
       <textarea value={txt} onChange={(e) => setTxt(e.target.value)} rows={6}
         className="w-full px-3 py-2 rounded-[8px] border border-[var(--line-strong)] bg-white text-[13px] leading-relaxed" />
       {g.numero ? (
-        <a href={"https://wa.me/" + g.numero + "?text=" + encodeURIComponent(txt)} target="_blank" rel="noreferrer" onClick={enviar}
+        <button type="button" onClick={() => abrirWhatsApp(g.numero, txt, enviar)}
           className="f-head mt-2 w-full inline-flex items-center justify-center text-[11px] min-h-[56px] rounded-[8px] border bg-[var(--signal)] text-white border-[var(--signal)] active:bg-[var(--signal-2)]">
           Enviar por WhatsApp · <span className="f-mono ml-1">{g.numero.slice(-8)}</span>
-        </a>
+        </button>
       ) : (
         <div className="mt-2 text-[12px]">● Número no válido. Revisá el celular de esta persona en PassKit.</div>
       )}
@@ -4216,10 +4239,10 @@ function FilaCliente({ c, cfg, nota, onEscrito, escrito, club, guardar }) {
             className="w-full px-3 py-2 rounded-[8px] border border-[var(--line-strong)] bg-white text-[13px] leading-relaxed" />
           {telOk ? (
             <div className="flex gap-2 mt-2">
-              <a href={waLink(c.tel, txt)} target="_blank" rel="noreferrer" onClick={()=>{ onEscrito && onEscrito(c); }}
+              <button type="button" onClick={()=>{ const t = String(c.tel).replace(/\D/g, ""); abrirWhatsApp(t.length === 8 ? "506" + t : t, txt, () => onEscrito && onEscrito(c)); }}
                 className="f-head flex-1 inline-flex items-center justify-center text-[10px] min-h-[48px] rounded-[8px] border bg-[var(--signal)] text-white border-[var(--signal)]">
                 Abrir chat · <span className="f-mono ml-1">{String(c.tel).replace(/\D/g, "").slice(-8)}</span>
-              </a>
+              </button>
               <Btn kind="ghost" className="tap-44 px-3" onClick={()=>{ navigator.clipboard && navigator.clipboard.writeText(txt); }}>Copiar</Btn>
             </div>
           ) : (
