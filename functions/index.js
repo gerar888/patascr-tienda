@@ -3,7 +3,9 @@
  * - actualizarClientes: la app lo llama con el botón "Actualizar Club".
  * - clientesNocturno:   lo mismo, solo, todas las noches a las 2 a. m.
  * - asignarPuntos:      cuando se guarda una venta con cliente del Club,
- *                       le suma los puntos en PassKit (se actualiza el pase).
+ *                       le suma los puntos en PassKit (se actualiza el pase)
+ *                       y, si la venta trae canje, le rebaja los canjeados.
+ * - quitarPuntos:       si se borra la venta, deshace las dos cosas.
  *
  * Las credenciales van como secretos de Firebase, nunca en el código:
  *   firebase functions:secrets:set PASSKIT_KEY
@@ -158,7 +160,25 @@ exports.asignarPuntos = onDocumentCreated(
     const v = snap.data();
     /* solo ventas registradas en el mostrador con cliente del Club.
        Las importaciones viejas no traen clienteId y no suman nada. */
-    if (!v.clienteId || v.puntosEstado) return;
+    if (!v.clienteId) return;
+
+    /* Canje: la venta trae los puntos que el cliente usó para pagar. Se rebajan
+       en PassKit antes de sumar los nuevos. 1 punto = ₡1. */
+    const canje = Math.floor(Number(v.canje) || 0);
+    if (canje > 0 && !v.canjeEstado) {
+      try {
+        await pk("PUT", "/members/member/points/burn", { id: v.clienteId, programId: PROGRAMA, points: canje });
+        await snap.ref.update({ canjeEstado: "ok" });
+        await col("clientes").doc(v.clienteId).set(
+          { puntos: FieldValue.increment(-canje), actualizado: Date.now() }, { merge: true }
+        );
+        logger.info(`Venta ${v.id}: se canjearon ${canje} pts de ${v.clienteId}`);
+      } catch (e) {
+        logger.error("No se pudo rebajar el canje", v.id, e);
+        await snap.ref.update({ canjeEstado: "error", canjeError: String(e.message || e).slice(0, 300) });
+      }
+    }
+    if (v.puntosEstado) return;
 
     const puntos = calcularPuntos(v);
     if (puntos <= 0) return snap.ref.update({ puntos: 0, puntosEstado: "ok" });
@@ -204,8 +224,22 @@ exports.quitarPuntos = onDocumentDeleted(
     const snap = evento.data;
     if (!snap) return;
     const v = snap.data();
+    if (!v.clienteId) return;
+    /* si la venta traía canje, se le devuelven los puntos que había usado */
+    const canje = Math.floor(Number(v.canje) || 0);
+    if (canje > 0 && v.canjeEstado === "ok") {
+      try {
+        await pk("PUT", "/members/member/points/earn", { id: v.clienteId, programId: PROGRAMA, points: canje });
+        await col("clientes").doc(v.clienteId).set(
+          { puntos: FieldValue.increment(canje), actualizado: Date.now() }, { merge: true }
+        );
+        logger.info(`Venta ${v.id} borrada: se devolvieron ${canje} pts canjeados a ${v.clienteId}`);
+      } catch (e) {
+        logger.error("No se pudo devolver el canje de la venta borrada", v.id, e);
+      }
+    }
     const puntos = Number(v.puntos) || 0;
-    if (!v.clienteId || v.puntosEstado !== "ok" || puntos <= 0) return;
+    if (v.puntosEstado !== "ok" || puntos <= 0) return;
     try {
       await pk("PUT", "/members/member/points/burn", { id: v.clienteId, programId: PROGRAMA, points: puntos });
       await col("clientes").doc(v.clienteId).set(

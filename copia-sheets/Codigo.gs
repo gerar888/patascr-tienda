@@ -28,7 +28,8 @@ const CUENTA_LECTURA = "copia-sheets@patascr-tienda.iam.gserviceaccount.com";
    no marca las ediciones, así que se detectan comparando con la corrida anterior. */
 const COLS = {
   ventas: ["id", "fecha", "fecha_hora", "detalle", "lineas", "monto", "descuento", "cliente_id", "cliente_nombre",
-           "pago", "canal", "puntos_asignados", "puntos_estado", "registrado_por", "estado", "editada", "_huella"],
+           "pago", "canal", "puntos_asignados", "puntos_estado", "registrado_por", "estado", "editada", "_huella",
+           "puntos_canjeados"],
   salidas: ["id", "fecha", "fecha_hora", "detalle", "categoria", "monto", "pago", "proveedor", "numero_factura",
             "contra_pedido", "credito", "pagado", "fecha_pago", "vence", "tarifa_iva", "sobre_tope",
             "registrado_por", "estado", "editada", "_huella"],
@@ -89,9 +90,14 @@ function copiaDiaria() {
       ventas: ventas.map(filaVenta_),
       salidas: gastos.map(filaSalida_),
       clientes: clientes.map(filaCliente_),
-      movimientos_puntos: ventas.filter((v) => v.clienteId && Number(v.puntos) > 0).map((v) => ({
-        id: v.id + "-suma", fecha: v.fecha || "", cliente_id: v.clienteId, tipo: "Suma",
-        puntos: Number(v.puntos) || 0, venta_id: v.id })),
+      movimientos_puntos: [].concat(
+        ventas.filter((v) => v.clienteId && Number(v.puntos) > 0).map((v) => ({
+          id: v.id + "-suma", fecha: v.fecha || "", cliente_id: v.clienteId, tipo: "Suma",
+          puntos: Number(v.puntos) || 0, venta_id: v.id })),
+        ventas.filter((v) => v.clienteId && Number(v.canje) > 0).map((v) => ({
+          id: v.id + "-canje", fecha: v.fecha || "", cliente_id: v.clienteId,
+          tipo: "Canje" + (v.canjeEstado === "ok" ? "" : " · " + (v.canjeEstado || "pendiente")),
+          puntos: -Math.floor(Number(v.canje)), venta_id: v.ventaRelacionada || v.id }))),
       movimientos_banco: movs.map((m) => ({
         id: m.id, fecha: m.fecha || "", fecha_hora: fh_(m.creado, m.fecha), tipo: m.tipo || "",
         metodo: m.metodo || m.destino || "", monto: num_(m.monto), nota: m.nota || "", registrado_por: m.usuario || "" })),
@@ -138,6 +144,7 @@ function filaVenta_(v) {
     pago: v.pago || "", canal: v.pago === "Otro" ? "Web" : "Tienda",
     puntos_asignados: v.puntos != null ? num_(v.puntos) : "", puntos_estado: v.puntosEstado || "",
     registrado_por: v.usuario || "",
+    puntos_canjeados: Number(v.canje) > 0 ? Math.floor(Number(v.canje)) : "",
   };
 }
 function filaSalida_(g) {
@@ -208,6 +215,9 @@ function pestana_(ss, n) {
     sh.setFrozenRows(1);
     const h = COLS[n].indexOf("_huella");
     if (h >= 0) sh.hideColumns(h + 1);
+  } else {
+    /* si se agregó una columna nueva al final, se le pone el encabezado */
+    sh.getRange(1, 1, 1, COLS[n].length).setValues([COLS[n]]).setFontWeight("bold");
   }
   return sh;
 }
