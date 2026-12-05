@@ -627,8 +627,9 @@ function armarGracias(venta, socio, ventas, cfg, puntosVenta, opts) {
   const todas = ventasDeSocio(socio, ventas, cfg).filter((v) => v.id !== venta.id).concat([venta]);
   const mascota = mascotaDe(socio.mascota);
   /* después de cobrar, PassKit todavía no tiene los puntos de esta venta; desde el historial ya los tiene */
-  const total = num(socio.puntos) + (manual ? 0 : num(puntosVenta));
+  const total = Math.max(0, num(socio.puntos) + (manual ? 0 : num(puntosVenta) - num(venta.canje)));
   const lineas = [`¡Gracias por tu compra, ${primerNombre(socio.nombre)}! 🐾`];
+  if (num(venta.canje) > 0) lineas.push(`Hoy canjeaste ${milesCR(venta.canje)} puntos (₡${milesCR(venta.canje)}).`);
   if (puntosVenta > 0) lineas.push(`Hoy sumaste ${milesCR(puntosVenta)} puntos y ya llevás ${milesCR(total)}.`);
   else lineas.push(`Ya llevás ${milesCR(total)} puntos.`);
   lineas.push(total >= 5000 ? "🎉 ¡Ya podés canjear ₡5.000 en tu próxima compra!" : `Te faltan ${milesCR(5000 - total)} puntos para canjear ₡5.000.`);
@@ -1583,6 +1584,7 @@ function VentaForm({ clientes, ventas, gastos, precios, enlaces, cierres, cfg, g
   const [cliente, setCliente] = useState("");
   const [clienteId, setClienteId] = useState(null);
   const [gracias, setGracias] = useState(null);
+  const [canje, setCanje] = useState("");   /* puntos que se usan para pagar parte de esta venta */
   const [sincronizando, setSincronizando] = useState(false);
   const [pago, setPago] = useState("Efectivo");
   const [importar, setImportar] = useState(false);
@@ -1650,10 +1652,18 @@ function VentaForm({ clientes, ventas, gastos, precios, enlaces, cierres, cfg, g
     .map((c) => ({ ...c, _et: etiquetaClub(c) }))
     .sort(porNombre), [clientes]);
   const miembro = clienteId ? club.find((c) => c.id === clienteId) : null;
-  const puntosVenta = miembro ? puntosDeVenta(num(monto), hayLineas ? items.map((i)=>({
-    modo: i.modo, total: num(i.total) * (totalItems > 0 ? num(monto)/totalItems : 1) })) : null) : 0;
+  /* Canje: 1 punto = ₡1. Se puede si tiene al menos el mínimo (Ajustes, 2.000).
+     Los puntos pagan parte del total; la venta queda por la plata que entra,
+     y los puntos nuevos se ganan solo sobre esa plata. */
+  const canjeMin = cfg && cfg.canjeMin != null ? num(cfg.canjeMin) : 2000;
+  const puedeCanjear = !!miembro && num(miembro.puntos) >= canjeMin;
+  const usarCanje = puedeCanjear ? Math.max(0, Math.min(Math.floor(num(canje)), Math.floor(num(miembro.puntos)), Math.floor(num(monto)))) : 0;
+  const plata = Math.max(0, num(monto) - usarCanje);
+  const puntosVenta = miembro ? puntosDeVenta(plata, hayLineas ? items.map((i)=>({
+    modo: i.modo, total: num(i.total) * (totalItems > 0 ? plata/totalItems : 1) })) : null) : 0;
 
   const escribirCliente = (txt) => {
+    setCanje("");
     const m = club.find((c) => c._et === txt);
     if (m) { setCliente(m.nombre); setClienteId(m.id); }
     else { setCliente(txt); setClienteId(null); }
@@ -1693,9 +1703,10 @@ function VentaForm({ clientes, ventas, gastos, precios, enlaces, cierres, cfg, g
   };
 
   const registrar = async () => {
-    const m = num(monto);
+    const m = plata;   /* la plata que entra; si hubo canje, el resto lo pagaron los puntos */
     let doc = { id: UID(), creado: Date.now(), fecha, monto: m, cliente: cliente.trim(), pago, usuario };
     if (miembro) doc.clienteId = miembro.id;   /* la Cloud Function le suma los puntos */
+    if (usarCanje > 0) { doc.canje = usarCanje; doc.totalAntesCanje = num(monto); }   /* y le rebaja los canjeados */
 
     if (porLinea && items.length) {
       /* factor de ajuste: si el cobro se editó a mano, se reparte proporcional
@@ -1721,8 +1732,8 @@ function VentaForm({ clientes, ventas, gastos, precios, enlaces, cierres, cfg, g
     await guardar("ventas", doc);
     const gr = miembro ? armarGracias(doc, miembro, ventas, cfg, puntosVenta) : null;
     setGracias(gr ? { ...gr, ventaId: doc.id } : null);
-    setProd(""); setMonto(""); setCliente(""); setClienteId(null); setItems([]); setAjustando(false);
-    aviso("Cobrado · " + C(m) + (miembro && puntosVenta > 0 ? " · +" + puntosVenta + " pts" : ""));
+    setProd(""); setMonto(""); setCliente(""); setClienteId(null); setItems([]); setAjustando(false); setCanje("");
+    aviso("Cobrado · " + C(m) + (usarCanje > 0 ? " · − " + usarCanje + " pts canjeados" : "") + (miembro && puntosVenta > 0 ? " · +" + puntosVenta + " pts" : ""));
     if (!porLinea && montoRef.current) montoRef.current.focus();
   };
 
@@ -1922,7 +1933,31 @@ function VentaForm({ clientes, ventas, gastos, precios, enlaces, cierres, cfg, g
               <span>★ Club Patas · <span className="f-mono">{(miembro.puntos || 0).toLocaleString("es-CR")}</span> pts</span>
               {puntosVenta > 0 && <span className="f-mono text-[var(--ink)]">+ {puntosVenta} pts</span>}
             </div>
-          ) : cliente.trim() && club.length > 0 ? (
+          ) : null}
+          {miembro && (puedeCanjear ? (
+            canje === "" ? (
+              <Btn kind="ghost" className="w-full mt-2" disabled={!(num(monto) > 0)}
+                onClick={()=>setCanje(String(Math.min(Math.floor(num(miembro.puntos)), Math.floor(num(monto)))))}>
+                Canjear puntos
+              </Btn>
+            ) : (
+              <div className="mt-2 rounded-[8px] border border-[var(--line-strong)] bg-white p-3">
+                <Lbl>Puntos a canjear · 1 punto = ₡1</Lbl>
+                <Inp inputMode="numeric" className="f-mono" value={canje} onChange={(e)=>setCanje(e.target.value.replace(/\D/g, ""))} />
+                <Linea label="Total" val={C(num(monto))} />
+                <Linea label="− Pagado con puntos" val={"− " + C(usarCanje)} />
+                <Linea label="Cobrar en plata" val={C(plata)} fuerte />
+                <div className="text-[11px] text-[var(--muted)] mt-1 f-mono">
+                  le quedan {Math.max(0, Math.floor(num(miembro.puntos)) - usarCanje).toLocaleString("es-CR")} pts
+                  {num(canje) > usarCanje ? " · ◐ no puede pasar de sus puntos ni del total" : ""}
+                </div>
+                <Btn kind="ghost" className="w-full mt-2" onClick={()=>setCanje("")}>Quitar canje</Btn>
+              </div>
+            )
+          ) : (
+            <div className="mt-1 text-[11px] text-[var(--muted)]">Canje desde {canjeMin.toLocaleString("es-CR")} pts.</div>
+          ))}
+          {!miembro && cliente.trim() && club.length > 0 ? (
             <div className="mt-1.5 text-[12px] text-[var(--muted)]">○ No está en el Club. Esta venta no suma puntos.</div>
           ) : null}
         </div>
@@ -1998,7 +2033,8 @@ function VentaForm({ clientes, ventas, gastos, precios, enlaces, cierres, cfg, g
           {faltante ? faltante : (
             <span className="flex items-baseline gap-2.5">
               <span>Cobrar</span>
-              <span className="f-mono text-[15px] normal-case tracking-normal">{C(num(monto))}</span>
+              <span className="f-mono text-[15px] normal-case tracking-normal">{C(plata)}</span>
+              {usarCanje > 0 && <span className="f-mono text-[11px] normal-case tracking-normal opacity-80">+ {usarCanje} pts</span>}
             </span>
           )}
         </Btn>
@@ -2552,6 +2588,17 @@ function Historial({ ventas, gastos, guardar, borrar, aviso, clientes, cfg }) {
 
       {edit && <EditarVentaModal v={edit} onClose={()=>setEdit(null)}
         socio={socioDeVenta(edit, clientes, cfg || {})}
+        onCanje={async (s, pts)=>{
+          /* canje que ya pasó: queda como un movimiento de ₡0 con los puntos usados.
+             La Cloud Function los rebaja en PassKit. */
+          const n = Math.floor(num(pts));
+          if (!(n > 0) || n > Math.floor(num(s.puntos))) { aviso("● Revisá los puntos: tiene " + Math.floor(num(s.puntos)) + " pts"); return; }
+          await guardar("ventas", { id: UID(), creado: Date.now(), fecha: hoyISO(), monto: 0, canje: n,
+            producto: "Canje de puntos", cliente: s.nombre, clienteId: s.id, pago: edit.pago || "Efectivo",
+            usuario: edit.usuario || "", ventaRelacionada: edit.id });
+          setEdit(null);
+          aviso("Canje registrado · − " + n + " pts a " + primerNombre(s.nombre));
+        }}
         onGracias={(s)=>{
           const g = armarGracias(edit, s, ventas, cfg || {}, num(edit.puntos), { manual: true });
           setEdit(null);
@@ -2567,8 +2614,9 @@ function Historial({ ventas, gastos, guardar, borrar, aviso, clientes, cfg }) {
   );
 }
 
-function EditarVentaModal({ v, onClose, onSave, onDelete, socio, onGracias }) {
+function EditarVentaModal({ v, onClose, onSave, onDelete, socio, onGracias, onCanje }) {
   const [f, setF] = useState({ ...v, monto: String(v.monto) });
+  const [pts, setPts] = useState(null);
   return (
     <Modal title="Editar venta" onClose={onClose}>
       <div className="grid grid-cols-3 gap-2 mb-3">
@@ -2588,6 +2636,16 @@ function EditarVentaModal({ v, onClose, onSave, onDelete, socio, onGracias }) {
       {socio && onGracias && (
         <Btn kind="signal" className="w-full mt-3" onClick={()=>onGracias(socio)}>Enviar gracias por WhatsApp · {primerNombre(socio.nombre)}</Btn>
       )}
+      {socio && onCanje && (pts === null ? (
+        <Btn kind="ghost" className="w-full mt-2" onClick={()=>setPts("")}>Registrar canje de puntos · tiene <span className="f-mono ml-1">{Math.floor(num(socio.puntos)).toLocaleString("es-CR")}</span></Btn>
+      ) : (
+        <div className="mt-3 border border-[var(--line-strong)] rounded-[8px] p-3">
+          <Lbl>Puntos que canjeó · 1 punto = ₡1</Lbl>
+          <Inp inputMode="numeric" className="f-mono" value={pts} onChange={(e)=>setPts(e.target.value.replace(/\D/g, ""))} placeholder="5000" />
+          <p className="text-[11px] text-[var(--muted)] mt-1.5 leading-relaxed">Se le rebajan en PassKit. Si esta venta quedó anotada por el total, bajale el monto a la plata que pagó y tocá Guardar.</p>
+          <Btn kind="signal" className="w-full mt-2" disabled={!(num(pts) > 0)} onClick={()=>onCanje(socio, pts)}>Rebajar {num(pts) > 0 ? Math.floor(num(pts)).toLocaleString("es-CR") + " pts" : ""}</Btn>
+        </div>
+      ))}
     </Modal>
   );
 }
@@ -6272,6 +6330,10 @@ function AjustesModal({ cfg, guardar, onClose }) {
             </div>
           </div>
           <p className="text-[11px] text-[var(--muted)] mt-1">Las palabras para reconocer cada tipo de producto están al inicio del código, en CATEGORIAS_PROD.</p>
+          <div className="mt-2">
+            <span className="text-[11px] text-[var(--muted)]">Canje desde, en puntos</span>
+            <Inp inputMode="numeric" className="f-mono" value={f.canjeMin != null ? String(f.canjeMin) : "2000"} onChange={(e)=>setF({...f, canjeMin: num(e.target.value)})} />
+          </div>
         </div>
 
         <button onClick={()=>setF({...f, noSubirPrecios: !f.noSubirPrecios})} aria-pressed={!!f.noSubirPrecios}
