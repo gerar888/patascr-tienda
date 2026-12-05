@@ -32,6 +32,17 @@ En Drive, la hoja → Compartir → la cuenta de Google conectada a Claude → *
 - **_log** tiene una fila por corrida: OK con las filas por pestaña, o el error.
   Si falla, también llega un correo "Error copia diaria Patas" y la hoja queda como estaba.
 
+## Resúmenes livianos (para el reporte diario de Claude)
+
+La hoja completa es muy grande para que el conector de Drive la baje entera. Por eso cada
+noche la copia también reescribe tres CSV en la misma carpeta:
+
+| Archivo | Qué trae |
+|---|---|
+| `resumen_ventas_90d.csv` | Una fila por venta de los últimos 90 días: fecha, hora, monto, pago, canal, cliente_id, productos, kg, puntos. |
+| `resumen_dias_90d.csv` | Una fila por día: ventas, transacciones, cuántas con Club y cuánto por la web. |
+| `resumen_clientes.csv` | Una fila por cliente del Club, ordenados por puntos: compras y monto en 90 días, última compra, ciclo (mediana de días entre compras) y atraso. |
+
 Revisión de noviembre: en `ventas`, sumá `monto` con `fecha` de 2026-11 y `estado = activa`.
 Tiene que dar lo mismo que el CSV del app.
 

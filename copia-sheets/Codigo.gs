@@ -114,6 +114,9 @@ function copiaDiaria() {
       escribir_(sh, n, datos);
       conteo[n] = datos.length;
     });
+    /* 4. resúmenes livianos en CSV aparte, para que Claude los pueda bajar enteros */
+    const res = resumenes_(ventas, clientes, hoy);
+    Object.keys(res).forEach((nombre) => { guardarCsv_(ss, nombre, res[nombre]); conteo[nombre] = res[nombre].length - 1; });
     log.appendRow([ahora, JSON.stringify(conteo), "OK", "", Math.round((Date.now() - t0) / 1000)]);
   } catch (e) {
     log.appendRow([ahora, "", "error", String(e && e.message || e).slice(0, 500), Math.round((Date.now() - t0) / 1000)]);
@@ -159,6 +162,61 @@ function filaCliente_(c) {
     ultimo_agradecimiento: c.ultimoAgradecimiento || "", proxima_compra_estimada: c.proximaCompraEstimada || "",
     actualizado: c.actualizado ? fh_(c.actualizado) : "",
   };
+}
+
+/* ===================== resúmenes para Claude =====================
+   La hoja completa es muy grande para que el conector de Drive la baje entera.
+   Estos tres CSV viven en la misma carpeta, se reescriben cada noche y traen solo
+   lo necesario para el reporte diario: ventas de 90 días, totales por día y clientes. */
+function resumenes_(ventas, clientes, hoy) {
+  const ms = (f) => new Date(f + "T12:00:00-06:00").getTime();
+  const DIA = 86400000, desde = ms(hoy) - 90 * DIA;
+  const v90 = ventas.filter((v) => v.fecha && ms(v.fecha) >= desde)
+    .sort((a, b) => String(a.fecha).localeCompare(String(b.fecha)) || num_(a.creado) - num_(b.creado));
+
+  const ventasCsv = [["fecha", "hora", "monto", "pago", "canal", "cliente_id", "productos", "kg", "puntos"]];
+  v90.forEach((v) => {
+    const items = Array.isArray(v.items) ? v.items : [];
+    const prods = (items.length ? items.map((i) => i.nombre) : [v.producto]).filter(Boolean).join(" + ").slice(0, 70);
+    ventasCsv.push([v.fecha, v.creado ? Utilities.formatDate(new Date(Number(v.creado)), ZONA, "HH:mm") : "",
+      Math.round(num_(v.monto)), v.pago || "", v.pago === "Otro" ? "Web" : "Tienda", v.clienteId || "", prods,
+      Math.round(items.reduce((a, i) => a + num_(i.kg), 0) * 10) / 10, v.puntos != null ? num_(v.puntos) : ""]);
+  });
+
+  const dias = {};
+  v90.forEach((v) => {
+    const d = dias[v.fecha] || (dias[v.fecha] = { ventas: 0, n: 0, club: 0, web: 0 });
+    d.ventas += num_(v.monto); d.n++; if (v.clienteId) d.club++; if (v.pago === "Otro") d.web += num_(v.monto);
+  });
+  const diasCsv = [["fecha", "ventas", "transacciones", "con_club", "ventas_web"]];
+  Object.keys(dias).sort().forEach((f) => diasCsv.push([f, Math.round(dias[f].ventas), dias[f].n, dias[f].club, Math.round(dias[f].web)]));
+
+  /* ritmo de compra con todas las ventas, no solo 90 días */
+  const fechas = {};
+  ventas.forEach((v) => { if (v.clienteId && v.fecha) (fechas[v.clienteId] = fechas[v.clienteId] || []).push(v.fecha); });
+  const mediana = (a) => { if (!a.length) return ""; const s = a.slice().sort((x, y) => x - y), m = Math.floor(s.length / 2); return Math.round(s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2); };
+  const clientesCsv = [["id", "nombre", "celular", "puntos", "compras_90d", "monto_90d", "ultima_compra", "dias_desde_ultima", "ciclo_dias", "atraso_dias"]];
+  clientes.filter((c) => c.estado !== "DELETED").forEach((c) => {
+    const f = Array.from(new Set(fechas[c.id] || [])).sort();
+    const brechas = f.slice(1).map((d, i) => (ms(d) - ms(f[i])) / DIA).filter((b) => b > 0);
+    const ult = f[f.length - 1] || "", desdeUlt = ult ? Math.round((ms(hoy) - ms(ult)) / DIA) : "";
+    const ciclo = mediana(brechas);
+    const de90 = v90.filter((v) => v.clienteId === c.id);
+    clientesCsv.push([c.id, c.nombre || "", c.celular || "", num_(c.puntos), de90.length,
+      Math.round(de90.reduce((a, v) => a + num_(v.monto), 0)), ult, desdeUlt, ciclo,
+      ciclo !== "" && desdeUlt !== "" ? desdeUlt - ciclo : ""]);
+  });
+  clientesCsv.splice(1, clientesCsv.length, ...clientesCsv.slice(1).sort((a, b) => b[3] - a[3]));
+
+  return { "resumen_ventas_90d.csv": ventasCsv, "resumen_dias_90d.csv": diasCsv, "resumen_clientes.csv": clientesCsv };
+}
+function guardarCsv_(ss, nombre, filas) {
+  const campo = (x) => { const s = String(x == null ? "" : x); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+  const texto = filas.map((r) => r.map(campo).join(",")).join("\n");
+  const carpeta = DriveApp.getFileById(ss.getId()).getParents().next();
+  const it = carpeta.getFilesByName(nombre);
+  if (it.hasNext()) it.next().setContent(texto);
+  else carpeta.createFile(nombre, texto, MimeType.CSV);
 }
 
 /* ===================== actualizar por id =====================
